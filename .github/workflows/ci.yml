@@ -41,7 +41,7 @@ jobs:
 
           assert isinstance(bundle, str) and bundle.strip(), f"invalid bundleName: {bundle!r}"
           assert isinstance(ver, str) and re.fullmatch(
-              r"\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?", ver
+              r"[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?", ver
           ), f"invalid versionName: {ver!r}"
           assert isinstance(code, int) and not isinstance(code, bool) and code > 0, (
               f"invalid versionCode: {code!r}"

@@ -940,7 +940,6 @@ struct RemotePage {
   @State vncColorDepth: number = 32;
   @State vncCompress: boolean = true;
   @State vncMaxFps: number = 30;
-  private vncMidClickTimer: number = -1;
   private lastMoveMs: number = 0;
   private lastMoveX: number = -1;
   private lastMoveY: number = -1;
@@ -999,7 +998,11 @@ struct RemotePage {
     this.vncCompress = s.vncCompress;
     this.vncMaxFps = s.vncMaxFps;
     if (applyPreset) {
-      this.applyOperationPreset(s.defaultPreset);
+      if (this.protocolName === 'VNC' && s.vncViewOnly) {
+        this.applyOperationPreset('watch');
+      } else {
+        this.applyOperationPreset(s.defaultPreset);
+      }
     }
     this.syncHighRefreshRate();
   }
@@ -1080,10 +1083,6 @@ struct RemotePage {
     this.clearKbLiftTimer();
     this.clearVmLeftHoldTimer();
     this.cancelPendingKeyboardPopup();
-    if (this.vncMidClickTimer >= 0) {
-      clearTimeout(this.vncMidClickTimer);
-      this.vncMidClickTimer = -1;
-    }
     if (this.vptrDragLock || this.vptrDragging) {
       this.vptrMouse((MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_UP);
       this.vptrDragLock = false;
@@ -1203,7 +1202,9 @@ struct RemotePage {
         this.syncHighRefreshRate();
         // Reconcile Rust persisted peer 'view-only' option with the user's active
         // preset so a previous Watch session never silently locks input.
-        this.setLocalViewOnly(this.viewOnly);
+        if (this.protocolName === 'RustDesk') {
+          this.setLocalViewOnly(this.viewOnly);
+        }
         const rm = getContext(this).resourceManager;
         this.connDetail =
           (ev.bool('secure') ? rm.getStringSync($r('app.string.conn_encrypted'))
@@ -2110,20 +2111,7 @@ struct RemotePage {
     if (this.viewOnly) {
       return;
     }
-    const maxW = Math.max(0, this.remoteW - 1);
-    const maxH = Math.max(0, this.remoteH - 1);
-    const rawX = this.pointerMode ? this.lastPtrX : this.lastTouchRx;
-    const rawY = this.pointerMode ? this.lastPtrY : this.lastTouchRy;
-    const rx = Math.max(0, Math.min(maxW, Math.round(rawX)));
-    const ry = Math.max(0, Math.min(maxH, Math.round(rawY)));
-    this.mouse((MOUSE_BUTTON_WHEEL << 3) | MOUSE_TYPE_DOWN, rx, ry);
-    if (this.vncMidClickTimer >= 0) {
-      clearTimeout(this.vncMidClickTimer);
-    }
-    this.vncMidClickTimer = setTimeout((): void => {
-      this.vncMidClickTimer = -1;
-      this.mouse((MOUSE_BUTTON_WHEEL << 3) | MOUSE_TYPE_UP, rx, ry);
-    }, 30) as number;
+    this.sendClickAtCurrent(MOUSE_BUTTON_WHEEL);
   }
 
   private applyVncOptions(colorDepth: number, compress: boolean, maxFps: number): void {

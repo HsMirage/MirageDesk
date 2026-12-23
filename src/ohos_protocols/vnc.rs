@@ -202,6 +202,7 @@ pub async fn run_session(
     // Initial full framebuffer request
     send_fb_update_req(&mut writer, false, fb_w as u16, fb_h as u16).await?;
     let mut fbu_in_flight = true;
+    let mut fbu_in_flight_incremental = false;
     let mut pending_bpp: Option<u8> = None;
     let mut pending_compress: Option<bool> = None;
     let mut pending_full_refresh = false;
@@ -238,9 +239,10 @@ pub async fn run_session(
                     ProtoCmd::Close => break,
                     ProtoCmd::Refresh => {
                         fbu_pending = false;
-                        if !fbu_in_flight {
+                        if !fbu_in_flight || (fbu_in_flight_incremental && pending_bpp.is_none()) {
                             send_fb_update_req(&mut writer, false, fb_w as u16, fb_h as u16).await?;
                             fbu_in_flight = true;
+                            fbu_in_flight_incremental = false;
                         } else {
                             pending_full_refresh = true;
                         }
@@ -291,9 +293,6 @@ pub async fn run_session(
                             if let Some(next_compress) = pending_compress.take() {
                                 vnc_compress = next_compress;
                                 enc_label = if vnc_compress { "Zlib" } else { "Raw" };
-                                if vnc_compress {
-                                    zlib_dec = Decompress::new(true);
-                                }
                                 let enc_msg = build_encodings_msg(vnc_compress);
                                 writer
                                     .write_all(&enc_msg)
@@ -303,6 +302,7 @@ pub async fn run_session(
                             fbu_pending = false;
                             send_fb_update_req(&mut writer, false, fb_w as u16, fb_h as u16).await?;
                             fbu_in_flight = true;
+                            fbu_in_flight_incremental = false;
                             let elapsed_ms = last_stat.elapsed().as_millis().max(1) as f32;
                             let kb_per_sec = (bytes_in_sec as f32 * 1000.0 / elapsed_ms) / 1024.0;
                             emit_event(
@@ -315,6 +315,15 @@ pub async fn run_session(
                                     ("codec_format", serde_json::json!(format!("RFB {enc_label} {bpp_mode}b"))),
                                 ],
                             );
+                        } else if fbu_in_flight
+                            && fbu_in_flight_incremental
+                            && (pending_bpp.is_some() || pending_compress.is_some())
+                        {
+                            // A static screen may stall an incremental FramebufferUpdate indefinitely;
+                            // send a 1x1 non-incremental nudge under the current pixel format so the
+                            // pending format/encoding switch applies without misaligning the stream.
+                            send_fb_update_req(&mut writer, false, 1, 1).await?;
+                            fbu_in_flight_incremental = false;
                         }
                     }
                     ProtoCmd::Mouse { mask, x, y, .. } => {
@@ -393,6 +402,7 @@ pub async fn run_session(
                 last_frame_time = Instant::now();
                 send_fb_update_req(&mut writer, fbu_incremental, fb_w as u16, fb_h as u16).await?;
                 fbu_in_flight = true;
+                fbu_in_flight_incremental = fbu_incremental;
             }
             read_res = reader.read_exact(&mut msg_type) => {
                 read_res.map_err(|e| format!("VNC read error: {e}"))?;
@@ -479,6 +489,7 @@ pub async fn run_session(
                             }
                         }
                         fbu_in_flight = false;
+                        fbu_in_flight_incremental = false;
                         emit_rgba_frame(&fb, fb_w as u32, fb_h as u32);
                         frames_in_sec += 1;
                         let mut applied_pending_opt = false;
@@ -495,9 +506,6 @@ pub async fn run_session(
                             if let Some(next_compress) = pending_compress.take() {
                                 vnc_compress = next_compress;
                                 enc_label = if vnc_compress { "Zlib" } else { "Raw" };
-                                if vnc_compress {
-                                    zlib_dec = Decompress::new(true);
-                                }
                                 let enc_msg = build_encodings_msg(vnc_compress);
                                 writer
                                     .write_all(&enc_msg)
@@ -533,6 +541,7 @@ pub async fn run_session(
                             fbu_pending = false;
                             send_fb_update_req(&mut writer, !force_full, fb_w as u16, fb_h as u16).await?;
                             fbu_in_flight = true;
+                            fbu_in_flight_incremental = !force_full;
                         } else {
                             // Non-blocking frame pacing so input commands stay 0ms responsive.
                             fbu_incremental = !force_full;

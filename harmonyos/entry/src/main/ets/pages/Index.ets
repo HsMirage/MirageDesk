@@ -441,21 +441,51 @@ struct Index {
     return port > 0 ? port : ProtoMeta.defaultPort(proto);
   }
 
+  private normalizeAccountKey(proto: string, username: string, domain: string): string {
+    if (proto === 'ssh') {
+      return username.trim().toLowerCase();
+    }
+    if (proto === 'rdp') {
+      return `${domain.trim().toLowerCase()}\\${username.trim().toLowerCase()}`;
+    }
+    return '';
+  }
+
   private isSameHostTarget(a: HostProfile, b: HostProfile): boolean {
     return a.protocol === b.protocol &&
       this.normalizeHostKey(a.protocol, a.host) === this.normalizeHostKey(b.protocol, b.host) &&
-      this.effectivePort(a.protocol, a.port) === this.effectivePort(b.protocol, b.port);
+      this.effectivePort(a.protocol, a.port) === this.effectivePort(b.protocol, b.port) &&
+      this.normalizeAccountKey(a.protocol, a.username, a.domain) ===
+        this.normalizeAccountKey(b.protocol, b.username, b.domain);
   }
 
-  private findExistingHost(proto: string, host: string, port: number): HostProfile | undefined {
+  private findExistingHost(proto: string, host: string, port: number,
+                           username: string = '', domain: string = ''): HostProfile | undefined {
     const key = this.normalizeHostKey(proto, host);
     const effPort = this.effectivePort(proto, port);
+    const acctKey = this.normalizeAccountKey(proto, username, domain);
     for (let i = 0; i < this.hosts.length; i++) {
       const h = this.hosts[i];
       if (h.protocol === proto &&
         this.normalizeHostKey(proto, h.host) === key &&
-        this.effectivePort(proto, h.port) === effPort) {
+        this.effectivePort(proto, h.port) === effPort &&
+        this.normalizeAccountKey(proto, h.username, h.domain) === acctKey) {
         return h;
+      }
+    }
+    if ((proto === 'rdp' || proto === 'ssh') &&
+      username.trim().length === 0 && domain.trim().length === 0) {
+      const matches: HostProfile[] = [];
+      for (let i = 0; i < this.hosts.length; i++) {
+        const h = this.hosts[i];
+        if (h.protocol === proto &&
+          this.normalizeHostKey(proto, h.host) === key &&
+          this.effectivePort(proto, h.port) === effPort) {
+          matches.push(h);
+        }
+      }
+      if (matches.length === 1) {
+        return matches[0];
       }
     }
     return undefined;
@@ -505,7 +535,7 @@ struct Index {
     const seen = new Map<string, HostProfile>();
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
-      const key = `${item.protocol}|${this.normalizeHostKey(item.protocol, item.host)}|${this.effectivePort(item.protocol, item.port)}`;
+      const key = `${item.protocol}|${this.normalizeHostKey(item.protocol, item.host)}|${this.effectivePort(item.protocol, item.port)}|${this.normalizeAccountKey(item.protocol, item.username, item.domain)}`;
       const existing = seen.get(key);
       if (existing !== undefined) {
         this.mergeMissingFields(existing, item);
@@ -778,9 +808,56 @@ struct Index {
         hlist.push(hp);
       }
       const deduped = this.deduplicateHosts(hlist);
+      let migratedCount = 0;
+      const rawRecent = p.getSync('recent_list', '') as string;
+      if (rawRecent.length > 0) {
+        const legacyItems = parseJsonArray(rawRecent);
+        for (let i = 0; i < legacyItems.length; i++) {
+          const it = legacyItems[i];
+          const peerId = evStr(it['peerId']).replace(/\s+/g, '');
+          if (peerId.length === 0) {
+            continue;
+          }
+          const remark = evStr(it['remark']).trim();
+          const legacySrc = evStr(it['source']);
+          const peerKey = this.normalizeHostKey('rustdesk', peerId);
+          let existing: HostProfile | undefined = undefined;
+          for (let j = 0; j < deduped.length; j++) {
+            const h = deduped[j];
+            if (h.protocol === 'rustdesk' &&
+              this.normalizeHostKey('rustdesk', h.host) === peerKey) {
+              existing = h;
+              break;
+            }
+          }
+          if (existing !== undefined) {
+            if (existing.remark.length === 0 && remark.length > 0) {
+              existing.remark = remark;
+              migratedCount++;
+            }
+          } else {
+            const hp = new HostProfile();
+            hp.id = `mig_${Date.now()}_${i}`;
+            hp.protocol = 'rustdesk';
+            hp.host = peerId;
+            hp.port = 0;
+            hp.name = remark.length > 0 ? remark : peerId;
+            hp.remark = remark;
+            hp.source = this.resolveDeviceSource('rustdesk', peerId, legacySrc);
+            deduped.push(hp);
+            migratedCount++;
+          }
+        }
+        p.putSync('recent_list', '');
+      }
       this.hosts = deduped;
-      if (deduped.length < hlist.length) {
-        hilog.info(LOG_DOMAIN, TAG, 'deduplicated %{public}d saved hosts', hlist.length - deduped.length);
+      if (deduped.length < hlist.length || migratedCount > 0 || rawRecent.length > 0) {
+        if (deduped.length < hlist.length) {
+          hilog.info(LOG_DOMAIN, TAG, 'deduplicated %{public}d saved hosts', hlist.length - deduped.length);
+        }
+        if (migratedCount > 0) {
+          hilog.info(LOG_DOMAIN, TAG, 'migrated %{public}d entries from legacy recent_list', migratedCount);
+        }
         this.saveHosts();
       }
     }).catch((e: BusinessError) => {
@@ -847,7 +924,7 @@ struct Index {
       const effPort = Number.isNaN(parsedPort) || parsedPort <= 0
         ? ProtoMeta.defaultPort(proto)
         : parsedPort;
-      const existing = this.findExistingHost(proto, trimmedPrefillHost, effPort);
+      const existing = this.findExistingHost(proto, trimmedPrefillHost, effPort, prefillUser);
       if (existing !== undefined) {
         this.openEditHostModal(existing);
         if (existing.source.length === 0 && prefillSource.length > 0) {

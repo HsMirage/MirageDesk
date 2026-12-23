@@ -446,7 +446,16 @@ struct TerminalPage {
   }
 
   private runSnippet(cmd: string): void {
-    this.sendRaw(cmd + '\r');
+    if (this.liveInputMode) {
+      const pending = this.sentLiveText.split(IME_SENTINEL).join('');
+      if (pending.length > 0) {
+        this.sendRaw('\x7f'.repeat(pending.length));
+      }
+      this.sendRaw(cmd + '\r');
+      this.resetLiveSentinel();
+    } else {
+      this.sendRaw(cmd + '\r');
+    }
     this.recordHistory(cmd);
     this.showSnippets = false;
   }
@@ -510,7 +519,9 @@ struct TerminalPage {
     }
     this.scrollTimer = setTimeout((): void => {
       this.scrollTimer = -1;
-      this.scroller.scrollEdge(Edge.Bottom);
+      if (this.isAtBottom) {
+        this.scroller.scrollEdge(Edge.Bottom);
+      }
     }, 33) as number;
   }
 
@@ -771,9 +782,14 @@ struct TerminalPage {
     if (value === prev) {
       return;
     }
-    // If the IME replaced the leading sentinel directly with new text, treat it
+    if (prev === IME_SENTINEL && value.length === 0) {
+      this.sendRaw('\x7f');
+      this.resetLiveSentinel();
+      return;
+    }
+    // If the IME replaced the bare sentinel directly with new text, treat it
     // as pure insertion rather than deleting an existing remote character.
-    if (prev.startsWith(IME_SENTINEL) && value.length > 0 && !value.startsWith(IME_SENTINEL)) {
+    if (prev === IME_SENTINEL && value.length > 0 && !value.startsWith(IME_SENTINEL)) {
       const inserted = value.split(IME_SENTINEL).join('');
       if (inserted.length > 0) {
         if (this.ctrlSticky || this.altSticky) {
@@ -788,17 +804,19 @@ struct TerminalPage {
       this.resetLiveSentinel();
       return;
     }
+    const prevClean = prev.split(IME_SENTINEL).join('');
+    const nextClean = value.split(IME_SENTINEL).join('');
     let common = 0;
-    while (common < prev.length && common < value.length &&
-      prev.charAt(common) === value.charAt(common)) {
+    while (common < prevClean.length && common < nextClean.length &&
+      prevClean.charAt(common) === nextClean.charAt(common)) {
       common++;
     }
-    const deletions = prev.length - common;
+    const deletions = prevClean.length - common;
     if (deletions > 0) {
       this.sendRaw('\x7f'.repeat(deletions));
     }
-    if (common < value.length) {
-      const appended = value.substring(common).split(IME_SENTINEL).join('');
+    if (common < nextClean.length) {
+      const appended = nextClean.substring(common);
       if (appended.length > 0) {
         if (this.ctrlSticky || this.altSticky) {
           this.sendWithStickyModifiers(appended.charAt(0));

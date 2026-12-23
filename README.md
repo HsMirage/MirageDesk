@@ -37,7 +37,9 @@
 
 ### 多协议一站式连接
 - 统一集成 **RustDesk**、**RDP**、**VNC**、**SSH** 与 **Moonlight（Sunshine 探测）** 五种入口，主界面精简为四栏底部导航（**RustDesk / 多协议 / 组网 / 设置**）。
-- 各协议独立 **局域网发现**，并支持 Tailnet 视角的多协议按 IP 聚合扫描，整合于「**+ 添加设备**」弹窗内。
+- 各协议独立 **局域网发现**，并支持 Tailnet 视角的多协议按 IP 聚合扫描，整合于「**+ 添加设备**」弹窗内；RustDesk 局域网扫描直接填入内网 IP，无需配置自定义服务器即可在开启 IP 直连时直接连接。
+- **紧凑分组设备列表与来源徽标**：移除独立「最近连接」列表，连接设备自动置顶排序（升级时自动迁移旧 `recent_list` 设备与备注）；全部协议列表采用紧凑分组白卡并区分 **内网 / 组网 / 自建 / 官方 / 公网** 5 类来源徽标，同时在「组网」页将 `RD` 快捷按钮置于首位。
+- **防重复与多账号隔离**：Tailscale / 局域网快速添加同一目标时自动复用编辑并合并缺失字段，同时按账号（SSH 用户名 / RDP 域+用户名）隔离同一服务器上的多份登录配置。
 
 ### 内置用户态 Tailscale 隧道（`tsnet`）
 - **零系统 VPN 依赖**：无需安装系统 VPN 或手动填写 API Key，浏览器登录 Tailscale 账号即可接入 Tailnet 并同步设备列表；高级模式亦支持填写 **Auth Key** 或自建 **Headscale URL**。
@@ -48,8 +50,8 @@
 
 ### 高帧低延迟远控渲染
 - **硬件直渲管线**：RustDesk 会话通过 `OhCodecDecoder` 调用 `OH_VideoDecoder` 直出 `OH_NativeWindow` Surface（兼有 `libvpx` 软解回退）；RDP / VNC 像素帧直接 blit 至 `OH_NativeWindow`。
-- **LTPO 高刷与独立脉冲保活**：覆写 `ohcodec` 与 `OH_NativeWindow` 默认视频 Surface 标签为 `OH_SURFACE_SOURCE_GAME` 并设置 `swap interval = 0`；使用独立的 `LtpoKeepAlivePulse` 子组件按 `60 / 90 / 120Hz` 锁定 LTPO 刷新率，避免主页面高频重渲染与无触摸降刷。
-- **抗误降频 QoS / ABR 恢复**：优化鸿蒙端 `fps_control`（无队列积压不误砍用户 `custom_fps`、恢复直达目标帧率）、解除公共中继下 `custom_image_quality` / `custom-fps` 静默降级、修复 `OhCodecDecoder` 单调微秒 PTS / 双帧抗抖动输出缓冲 / 帧计数同步与软解多线程配置，并内置 `OhosQualityGuard` 在低延迟下无感恢复被压低的远端 ABR 码率。
+- **LTPO 高刷与独立脉冲保活**：在 `OH_VideoDecoder_Start()` 前后均将 `OH_NativeWindow` 表面标签覆写为 `OH_SURFACE_SOURCE_GAME` 并设置 `swap interval = 0`；使用独立的 `LtpoKeepAlivePulse` 子组件锁定目标 `60 / 90 / 120Hz` 刷新区间，避免主页面高频重渲染与无触摸降刷。
+- **抗误降频 QoS / ABR 与有序渲染队列**：优化鸿蒙端 `fps_control`（无队列积压不误砍用户 `custom_fps`、恢复直达目标帧率）、解除公共中继下 `custom_image_quality` / `custom-fps` 静默降级、将 `OhCodecDecoder` 输出改为 `MAX_SURFACE_QUEUE = 2` 有序突发队列并精确统计真实上屏帧数（`take_ohos_rendered_delta`），内置 `OhosQualityGuard` 在低延迟下无感恢复被压低的远端 ABR 码率。
 
 ---
 
@@ -57,10 +59,10 @@
 
 | 协议 | 核心引擎 | 画面 / 终端方式 | 认证方式 | 剪贴板 | 特色交互与参数 | Tailscale `tsnet` | 局域网发现 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| **RustDesk** | 上游 RustDesk 核心引擎 | `OhCodecDecoder` (`OH_VideoDecoder`) 硬解直渲 + `libvpx` 软解 | ID + 访问密码 / 服务端鉴权 | 双向（文本 / HTML / 图片） | 完整操作预设、缩放漫游、虚拟快捷键悬浮层、QoS / ABR 自适应 | ✅ | ✅ `UDP 21119` 广播 + `TCP 21118` 回退 |
+| **RustDesk** | 上游 RustDesk 核心引擎 | `OhCodecDecoder` (`OH_VideoDecoder`) 硬解直渲 + `libvpx` 软解 | ID / 内网 IP 直连 + 访问密码 / 服务端鉴权 | 文本双向 / 图片与 HTML 接收 | 完整操作预设、缩放漫游、虚拟快捷键悬浮层、QoS / ABR 自适应与 120fps 有序队列 | ✅ | ✅ `UDP 21119` 广播 + `TCP 21118` 回退（直填 IP） |
 | **RDP** | 纯 Rust `IronRDP` | 解码为 `RGBA8888` 直写 `OH_NativeWindow` | TLS + CredSSP/NLA / 标准 RDP 安全 | 暂未接入 | `16/32`-bit 色深、DPI 缩放（`100–200%`）、性能模式、键盘布局、手动重绘 | ✅ | ✅ `TCP 3389` + NetBIOS `UDP 137` 主机名解析 |
 | **VNC** | 纯 Rust 异步 RFB `3.3/3.7/3.8` | `Raw` / `CopyRect` / `Zlib` / `DesktopSize` 直写 `OH_NativeWindow` | Security `None` / VNC Auth (RFC 6143 DES) | 双向文本（可开关） | Linux / Win / macOS 键位预设、会话内实时切换压缩与 `8/16/32`-bit 色深 / FPS 上限、只读模式、全屏刷新与 X11 中键 | ✅ | ✅ `TCP 5900` 并发扫描 |
-| **SSH** | 纯 Rust 异步 `russh` (SSH2) | ArkTS 原生 PTY 终端（ANSI 清屏/清行与 CSI/OSC 清理） | OpenSSH 私钥 / 密码 / PAM 交互 / `none`（兼容 Tailscale SSH） | 一键复制输出 / 系统 PasteButton 粘贴 | 直通/行输入双模式、5 套预设快捷键盘（常用/符号/Vim/Tmux/F键）、运维命令片段库、SHA-256 指纹、双指缩放字号与 4 套主题 | ✅ | ✅ `TCP 22` 并发扫描 |
+| **SSH** | 纯 Rust 异步 `russh` (SSH2) | ArkTS 原生 PTY 终端（ANSI 清屏/清行与 CSI/OSC 清理） | OpenSSH 私钥 / 密码 / PAM（预存密码自动应答） / `none`（兼容 Tailscale SSH） | 一键复制输出 / 系统 PasteButton 粘贴 | 直通/行输入双模式、5 套预设快捷键盘（常用/符号/Vim/Tmux/F键）、运维命令片段库、SHA-256 指纹、双指缩放字号与 4 套主题 | ✅ | ✅ `TCP 22` 并发扫描 |
 | **Moonlight** | Sunshine / GameStream HTTP 探测（`reqwest` + `rustls`） | 探测与参数预设阶段（ENet + RTP/FEC 串流待后续版本接入） | 主机配对状态检测（`:47989/serverinfo`） | — | 解析主机版本、`H.264` / `HEVC` / `HEVC/HDR10` / `AV1` 能力与串流预设配置 | ✅（经 SOCKS5 代理） | ✅ `TCP 47989` + `/serverinfo` XML 探测 |
 
 ---
@@ -98,7 +100,7 @@ flowchart LR
 
 ### SSH 移动终端体验（`TerminalPage`）
 - **实时直通 / 行输入双模式**：直通模式（Termius / Blink 风格）按键即时发送至远端 PTY，支持单击单次、双击常驻的 `Ctrl•` / `Alt•` 修饰键与外接物理键盘按键转发；行输入模式支持草稿编辑与最近 20 条去重命令历史回溯。
-- **5 套场景化快捷键盘**：按 **常用 / 符号 / Vim / Tmux / F键** 分类切换，方向键与翻页键支持长按连发；内置 4 组高频运维 **命令片段库**，支持自定义片段增删持久化以及一键「执行」或「填入」。
+- **5 套场景化快捷键盘**：按 **常用 / 符号 / Vim / Tmux / F键** 分类切换，方向键支持长按连发；内置 4 组高频运维 **命令片段库**，支持自定义片段增删持久化以及一键「执行」或「填入」。
 - **阅读与外观定制**：实时显示网格尺寸（如 `86×32`）与服务端 SHA-256 指纹；浏览历史日志时悬浮「`↓`」回到底部按钮；双指捏合缩放字号并支持 `ink` / `emerald` / `amber` / `paper` 四套主题实时切换。
 
 ### VNC 场景化交互与实时调节
