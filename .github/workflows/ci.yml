@@ -1,263 +1,125 @@
+# 公开仓库质量门：版本号规范、多语言键对称、签名凭据/产物泄漏检查与脚本语法校验。
 name: CI
 
-env:
-#   MIN_SUPPORTED_RUST_VERSION: "1.46.0"
-#   CICD_INTERMEDIATES_DIR: "_cicd-intermediates"
-  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
-  # for multiarch gcc compatibility
-  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
-
 on:
-  workflow_dispatch:
-  pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "README.md"
   push:
     branches:
-      - master
-    paths-ignore:
-      - ".github/**"
-      - "docs/**"
-      - "README.md"
-      - "res/**"
-      - "appimage/**"
-      - "flatpak/**"
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # ensure_cargo_fmt:
-  #   name: Ensure 'cargo fmt' has been run
-  #   runs-on: ubuntu-20.04
-  #   steps:
-  #   - uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
-  #     with:
-  #       toolchain: stable
-  #       default: true
-  #       profile: minimal
-  #       components: rustfmt
-  #   - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
-  #   - run: cargo fmt -- --check
-
-  # min_version:
-  #   name: Minimum supported rust version
-  #   runs-on: ubuntu-20.04
-  #   steps:
-  #   - name: Checkout source code
-  #     uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3
-  #     with:
-  #       submodules: recursive
-
-  #   - name: Install rust toolchain (v${{ env.MIN_SUPPORTED_RUST_VERSION }})
-  #     uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
-  #     with:
-  #       toolchain: ${{ env.MIN_SUPPORTED_RUST_VERSION }}
-  #       default: true
-  #       profile: minimal # minimal component installation (ie, no documentation)
-  #       components: clippy
-  #   - name: Run clippy (on minimum supported rust version to prevent warnings we can't fix)
-  #     uses: actions-rs/cargo@844f36862e911db73fe0815f00a4a2602c279505 # v1
-  #     with:
-  #       command: clippy
-  #       args: --locked --all-targets --all-features -- --allow clippy::unknown_clippy_lints
-  #   - name: Run tests
-  #     uses: actions-rs/cargo@844f36862e911db73fe0815f00a4a2602c279505 # v1
-  #     with:
-  #       command: test
-  #       args: --locked
-
-  build:
-    name: ${{ matrix.job.target }} (${{ matrix.job.os }})
-    runs-on: ${{ matrix.job.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        job:
-          # - { target: aarch64-unknown-linux-gnu   , os: ubuntu-20.04, use-cross: true }
-          # - { target: arm-unknown-linux-gnueabihf , os: ubuntu-20.04, use-cross: true }
-          # - { target: arm-unknown-linux-musleabihf, os: ubuntu-20.04, use-cross: true }
-          # - { target: i686-pc-windows-msvc        , os: windows-2022                  }
-          # - { target: i686-unknown-linux-gnu      , os: ubuntu-20.04, use-cross: true }
-          # - { target: i686-unknown-linux-musl     , os: ubuntu-20.04, use-cross: true }
-          # - { target: x86_64-apple-darwin         , os: macos-10.15                   }
-          # - { target: x86_64-pc-windows-gnu       , os: windows-2022                  }
-          # - { target: x86_64-pc-windows-msvc      , os: windows-2022                  }
-          # - { target: aarch64-pc-windows-msvc     , os: windows-11-arm                }
-          - { target: x86_64-unknown-linux-gnu    , os: ubuntu-24.04                  }
-          # - { target: x86_64-unknown-linux-musl   , os: ubuntu-20.04, use-cross: true }
+  check:
+    runs-on: ubuntu-latest
     steps:
-    - name: Free Disk Space (Ubuntu)
-      if: runner.os == 'Linux'
-      # jlumbroso/free-disk-space@v1.3.1 is used in .github\workflows\flutter-build.yml
-      # But pinning to a specific version to avoid unexpected issues is preferred.
-      uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
-      with:
-        tool-cache: false
-        android: true
-        dotnet: true
-        haskell: true
-        large-packages: false
-        docker-images: true
-        swap-storage: false
+      - uses: actions/checkout@v4
 
-    - name: Export GitHub Actions cache environment variables
-      uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-      with:
-        script: |
-          core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-          core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+      - name: 校验 app.json5 版本字段与格式
+        run: |
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
 
-    - name: Checkout source code
-      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      with:
-        persist-credentials: false
-        submodules: recursive
+          raw = Path("harmonyos/AppScope/app.json5").read_text(encoding="utf-8")
+          raw = re.sub(r"/\*.*?\*/", "", raw, flags=re.S)
+          raw = re.sub(r"//.*", "", raw)
+          raw = re.sub(r",(\s*[}\]])", r"\1", raw)
+          data = json.loads(raw)
+          app = data.get("app", {})
 
-    - name: Install prerequisites
-      shell: bash
-      run: |
-        case ${{ matrix.job.target }} in
-          x86_64-unknown-linux-gnu)
-            sudo apt-get -y update
-            sudo apt-get install -y \
-               clang \
-               cmake \
-               curl \
-               gcc \
-               git \
-               g++ \
-               libasound2-dev \
-               libunwind-dev \
-               libgstreamer1.0-dev \
-               libgstreamer-plugins-base1.0-dev \
-               libgtk-3-dev \
-               libpulse-dev \
-               libva-dev \
-               libvdpau-dev \
-               libxcb-randr0-dev \
-               libxcb-shape0-dev \
-               libxcb-xfixes0-dev \
-               libxdo-dev \
-               libxfixes-dev \
-               nasm \
-               wget
-            ;;
-          # arm-unknown-linux-*) sudo apt-get -y update ; sudo apt-get -y install gcc-arm-linux-gnueabihf ;;
-          # aarch64-unknown-linux-gnu) sudo apt-get -y update ; sudo apt-get -y install gcc-aarch64-linux-gnu ;;
-        esac
+          bundle = app.get("bundleName", "")
+          ver = app.get("versionName", "")
+          code = app.get("versionCode")
 
-    - name: Setup vcpkg with Github Actions binary cache
-      uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
-      with:
-        vcpkgDirectory: /opt/artifacts/vcpkg
-        vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          assert isinstance(bundle, str) and bundle.strip(), f"invalid bundleName: {bundle!r}"
+          assert isinstance(ver, str) and re.fullmatch(
+              r"\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?", ver
+          ), f"invalid versionName: {ver!r}"
+          assert isinstance(code, int) and not isinstance(code, bool) and code > 0, (
+              f"invalid versionCode: {code!r}"
+          )
+          print(f"OK: bundleName={bundle} versionName={ver} versionCode={code}")
+          PY
 
-    - name: Install vcpkg dependencies
-      run: |
-        $VCPKG_ROOT/vcpkg install --x-install-root="$VCPKG_ROOT/installed"
-      shell: bash
+      - name: 校验中英文 string.json 合法且键集合对称
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
 
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-      with:
-        toolchain: stable
-        targets: ${{ matrix.job.target }}
-        components: ''
+          def load_keys(path: str) -> set[str]:
+              data = json.loads(Path(path).read_text(encoding="utf-8"))
+              items = data.get("string")
+              assert isinstance(items, list), f"{path}: missing 'string' array"
+              seen = set()
+              dups = []
+              for item in items:
+                  name = item.get("name")
+                  assert isinstance(name, str) and name, f"{path}: invalid key {item!r}"
+                  assert isinstance(item.get("value"), str), f"{path}: invalid value for {name}"
+                  if name in seen:
+                      dups.append(name)
+                  seen.add(name)
+              assert not dups, f"{path}: duplicate keys {dups}"
+              return seen
 
-    - name: Show version information (Rust, cargo, GCC)
-      shell: bash
-      run: |
-        gcc --version || true
-        rustup -V
-        rustup toolchain list
-        rustup default
-        cargo -V
-        rustc -V
+          base_keys = load_keys("harmonyos/entry/src/main/resources/base/element/string.json")
+          zh_keys = load_keys("harmonyos/entry/src/main/resources/zh_CN/element/string.json")
+          assert base_keys == zh_keys, (
+              f"string.json mismatch: base-zh={sorted(base_keys - zh_keys)}, "
+              f"zh-base={sorted(zh_keys - base_keys)}"
+          )
+          print(f"OK: string.json valid and symmetric ({len(base_keys)} keys)")
+          PY
 
-    - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-      with:
-        # PRs restore master's entry; letting each PR save its own ~2 GB evicts the other caches.
-        save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: 校验 build-profile.json5 未泄漏签名凭据
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
 
-    - name: Build
-      uses: actions-rs/cargo@844f36862e911db73fe0815f00a4a2602c279505 # v1
-      with:
-        use-cross: ${{ matrix.job.use-cross }}
-        command: build
-        args: --locked --target=${{ matrix.job.target }}
+          text = Path("harmonyos/build-profile.json5").read_text(encoding="utf-8")
+          text_no_comments = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+          text_no_comments = re.sub(r"//.*", "", text_no_comments)
+          assert re.search(r"signingConfigs\s*:\s*\[\s*\]", text_no_comments), (
+              "harmonyos/build-profile.json5 must keep signingConfigs: []"
+          )
+          for forbidden in ("storePassword", "keyPassword", "storeFile", "certpath", "profile"):
+              assert forbidden not in text_no_comments, (
+                  f"harmonyos/build-profile.json5 contains forbidden signing field: {forbidden}"
+              )
+          print("OK: harmonyos/build-profile.json5 has no signing credentials")
+          PY
 
-    - name: clean
-      shell: bash
-      run: |
-        cargo clean
+      - name: 校验未误提交安装包或签名文件
+        run: |
+          set -euo pipefail
+          bad="$(git ls-files | grep -E '\.(hap|app|p12|p7b|cer|jks)$' || true)"
+          if [[ -n "$bad" ]]; then
+            echo "::error::检测到不应入库的安装包或签名文件："
+            echo "$bad"
+            exit 1
+          fi
+          echo "OK: no tracked package or signing files"
 
-    # - name: Strip debug information from executable
-    #   id: strip
-    #   shell: bash
-    #   run: |
-    #     # Figure out suffix of binary
-    #     EXE_suffix=""
-    #     case ${{ matrix.job.target }} in
-    #       *-pc-windows-*) EXE_suffix=".exe" ;;
-    #     esac;
-
-    #     # Figure out what strip tool to use if any
-    #     STRIP="strip"
-    #     case ${{ matrix.job.target }} in
-    #       arm-unknown-linux-*) STRIP="arm-linux-gnueabihf-strip" ;;
-    #       aarch64-unknown-linux-gnu) STRIP="aarch64-linux-gnu-strip" ;;
-    #       *-pc-windows-msvc) STRIP="" ;;
-    #     esac;
-
-    #     # Setup paths
-    #     BIN_DIR="${{ env.CICD_INTERMEDIATES_DIR }}/stripped-release-bin/"
-    #     mkdir -p "${BIN_DIR}"
-    #     BIN_NAME="${{ env.PROJECT_NAME }}${EXE_suffix}"
-    #     BIN_PATH="${BIN_DIR}/${BIN_NAME}"
-
-    #     # Copy the release build binary to the result location
-    #     cp "target/${{ matrix.job.target }}/release/${BIN_NAME}" "${BIN_DIR}"
-
-    #     # Also strip if possible
-    #     if [ -n "${STRIP}" ]; then
-    #       "${STRIP}" "${BIN_PATH}"
-    #     fi
-
-    #     # Let subsequent steps know where to find the (stripped) bin
-    #     echo ::set-output name=BIN_PATH::${BIN_PATH}
-    #     echo ::set-output name=BIN_NAME::${BIN_NAME}
-
-    - name: Set testing options
-      id: test-options
-      shell: bash
-      run: |
-        # test only library unit tests and binary for arm-type targets
-        unset CARGO_TEST_OPTIONS
-
-        case ${{ matrix.job.target }} in
-          arm-* | aarch64-*)
-            CARGO_TEST_OPTIONS="--lib --bin ${PROJECT_NAME}"
-            ;;
-          *)
-            CARGO_TEST_OPTIONS="--workspace --no-fail-fast"
-            ;;
-        esac;
-
-        #deprecated echo ::set-output name=CARGO_TEST_OPTIONS::${CARGO_TEST_OPTIONS}
-        echo "CARGO_TEST_OPTIONS=${CARGO_TEST_OPTIONS}" >> $GITHUB_ENV
-        echo "CARGO_TEST_OPTIONS=${CARGO_TEST_OPTIONS}" >> $GITHUB_OUTPUT
-
-    - name: Run tests
-      uses: actions-rs/cargo@844f36862e911db73fe0815f00a4a2602c279505 # v1
-      with:
-        use-cross: ${{ matrix.job.use-cross }}
-        command: test
-        args: --locked --target=${{ matrix.job.target }} ${{ steps.test-options.outputs.CARGO_TEST_OPTIONS}}
-
-    # drm and unix-file-copy-paste are off by default, so the run above compiles none of their tests.
-    - name: Run drm and unix-file-copy-paste tests
-      if: matrix.job.target == 'x86_64-unknown-linux-gnu'
-      shell: bash
-      run: |
-        cargo test --locked --target=${{ matrix.job.target }} --lib --features drm,drm-wake
-        cargo test --locked --target=${{ matrix.job.target }} -p scrap --features drm
-        cargo test --locked --target=${{ matrix.job.target }} -p clipboard --features unix-file-copy-paste
+      - name: 校验 HarmonyOS 构建脚本语法
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          scripts=(harmonyos/client/*.sh)
+          shopt -u nullglob
+          for script in "${scripts[@]}"; do
+            case "$(head -n1 "$script")" in
+              *bash*) echo "--- $script (bash)"; bash -n "$script" ;;
+              *)      echo "--- $script (sh)";   sh -n "$script" ;;
+            esac
+          done
+          echo "OK: ${#scripts[@]} scripts checked"

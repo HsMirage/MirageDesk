@@ -1,0 +1,186 @@
+# 公开发版：推 v* tag 或由 pr-release.yml 调用时校验版本并生成 GitHub Release。
+# Release 说明优先取关联 PR 的标题与正文（过滤模板注释与勾选段）；
+# 若非 PR 合入，回退到 HEAD 提交信息。
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: "本次发布的版本 tag（例如 v1.0.11）"
+        required: true
+        type: string
+      pr_number:
+        description: "触发本次发布的 PR 编号（可选，用于生成 Release 说明）"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  verify:
+    name: 版本一致性
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 确定发布 tag 并校验 app.json5 版本一致性与凭据安全
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          raw = Path("harmonyos/AppScope/app.json5").read_text(encoding="utf-8")
+          raw = re.sub(r"/\*.*?\*/", "", raw, flags=re.S)
+          raw = re.sub(r"//.*", "", raw)
+          raw = re.sub(r",(\s*[}\]])", r"\1", raw)
+          app = json.loads(raw).get("app", {})
+          ver = app.get("versionName", "")
+
+          input_tag = os.environ.get("INPUT_TAG", "")
+          event_ref = os.environ.get("EVENT_REF", "")
+          event_ref_name = os.environ.get("EVENT_REF_NAME", "")
+
+          if input_tag:
+              tag = input_tag
+              is_release = "true"
+          elif event_ref.startswith("refs/tags/v"):
+              tag = event_ref_name
+              is_release = "true"
+          else:
+              tag = f"v{ver}"
+              is_release = "false"
+
+          print(f"tag={tag} is_release={is_release} versionName={ver}")
+          if is_release == "true" and tag.removeprefix("v") != ver:
+              raise SystemExit(f"::error::tag {tag} 与 harmonyos/AppScope/app.json5 的 {ver} 不一致")
+
+          bp = Path("harmonyos/build-profile.json5").read_text(encoding="utf-8")
+          bp = re.sub(r"/\*.*?\*/", "", bp, flags=re.S)
+          bp = re.sub(r"//.*", "", bp)
+          assert re.search(r"signingConfigs\s*:\s*\[\s*\]", bp), (
+              "harmonyos/build-profile.json5 must keep signingConfigs: []"
+          )
+          for forbidden in ("storePassword", "keyPassword", "storeFile", "certpath", "profile"):
+              assert forbidden not in bp, f"forbidden signing field in build-profile.json5: {forbidden}"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"is_release={is_release}\n")
+          PY
+
+  release:
+    name: 生成 Release
+    needs: [verify]
+    if: needs.verify.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 生成 Release 说明
+        id: notes
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG}"
+          version="${tag#v}"
+          commit="$(git rev-parse HEAD)"
+
+          pr_number="${INPUT_PR_NUMBER}"
+          if [[ -z "$pr_number" ]]; then
+            pr_number="$(gh api "repos/${REPO}/commits/${commit}/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "main")] | sort_by(.merged_at) | last | .number // empty' 2>/dev/null || true)"
+          fi
+
+          title=""
+          body=""
+          if [[ -n "$pr_number" ]]; then
+            pr_json="$(gh api "repos/${REPO}/pulls/${pr_number}" 2>/dev/null || true)"
+            if [[ -n "$pr_json" ]]; then
+              pr_title="$(printf '%s' "$pr_json" | jq -r '.title // empty')"
+              pr_body="$(printf '%s' "$pr_json" | jq -r '.body // empty')"
+              cleaned_body="$(PR_BODY="$pr_body" python3 - <<'PY'
+          import os, re
+          text = os.environ.get("PR_BODY", "")
+          text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+          text = re.sub(r"\n##\s*发版确认[\s\S]*$", "", text)
+          lines = [line.rstrip() for line in text.splitlines()]
+          while lines and not lines[0].strip():
+              lines.pop(0)
+          while lines and not lines[-1].strip():
+              lines.pop()
+          print("\n".join(lines))
+          PY
+          )"
+              if [[ -n "$pr_title" ]]; then
+                clean_title="${pr_title#发布 }"
+                if [[ "$clean_title" == *"$tag"* || "$clean_title" == *"$version"* ]]; then
+                  title="$clean_title"
+                else
+                  title="${tag}：${clean_title}"
+                fi
+              fi
+              body="$cleaned_body"
+            fi
+          fi
+
+          if [[ -z "$title" ]]; then
+            subject="$(git log --format=%s -1 "$commit")"
+            body="$(git log --format=%b -1 "$commit")"
+            title="${subject#发布 }"
+          fi
+
+          echo "commit=$commit"
+          echo "pr_number=${pr_number:-none}"
+          echo "title=$title"
+          {
+            echo "title<<MIRAGEDESK_TITLE_EOF"
+            printf '%s\n' "$title"
+            echo "MIRAGEDESK_TITLE_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          prev="$(git describe --tags --abbrev=0 "${commit}^" 2>/dev/null || true)"
+          {
+            if [[ -n "${body//[[:space:]]/}" ]]; then
+              printf '%s\n' "$body"
+            else
+              printf '%s\n' "$title"
+            fi
+            echo
+            echo "---"
+            if [[ -n "$pr_number" ]]; then
+              echo "**发布 PR**：#${pr_number}"
+            fi
+            if [[ -n "$prev" && "$prev" != "$tag" ]]; then
+              echo "**完整改动**：https://github.com/${REPO}/compare/${prev}...${tag}"
+            fi
+          } > "$RUNNER_TEMP/notes.md"
+          echo "--- 生成的 Release 说明 ---"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: ${{ steps.notes.outputs.title }}
+          body_path: ${{ runner.temp }}/notes.md
