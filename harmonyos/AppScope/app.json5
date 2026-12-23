@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "com.miragedesk.app",
+    "vendor": "miragedesk",
+    "versionCode": 1000011,
+    "versionName": "1.0.10",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

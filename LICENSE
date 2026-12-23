@@ -1,0 +1,86 @@
+MirageDesk Non-Commercial + No-Claude License (MirageDesk-NC-NoClaude-1.0)
+Inspired by MITNC-1.0 (MIT + NO CLAUDE License)
+
+Copyright (c) 2026 HsMirage (MirageDesk)
+
+This is a custom source-available license (NOT an OSI-approved Open Source license).
+
+1. Permitted Non-Commercial Grant
+Subject to the restrictions and exclusions below, permission is hereby granted,
+free of charge, to any natural person or non-excluded organization obtaining a
+copy of this software, its source code, assets, and associated documentation
+files (the "Work"), to use, copy, modify, merge, publish, and distribute the
+Work SOLELY for personal, educational, academic research, or other strictly
+non-commercial purposes, provided that:
+  (a) the above copyright notice, this license notice, and all upstream
+      attribution notices are included in all copies or substantial portions
+      of the Work; and
+  (b) any modified or derivative version retains all restrictions set forth
+      in Sections 2, 3, 4, and 5 below.
+
+2. Non-Commercial Restriction
+No commercial use of the Work is permitted without a separate, prior, express
+written commercial license granted by HsMirage. Prohibited commercial uses
+include, without limitation:
+  (a) selling, licensing, renting, or leasing the Work or any derivative work;
+  (b) offering the Work as a paid hosted service, SaaS, managed remote-desktop
+      service, or fee-bearing technical support product;
+  (c) bundling or embedding the Work into any commercial software, hardware,
+      or enterprise product distributed or operated for direct or indirect
+      monetary compensation or commercial advantage.
+
+3. Exclusion of Anthropic and Claude (Inspired by MITNC-1.0)
+Notwithstanding Section 1, NO license, permission, or right whatsoever is
+granted to any of the following "Excluded Parties":
+  (a) Anthropic, PBC, its parent companies, subsidiaries, affiliates,
+      successors, and assigns;
+  (b) any employee, officer, director, contractor, or agent acting on behalf
+      of or for the benefit of Anthropic, PBC or its affiliates; and
+  (c) any automated crawler, scraper, indexing system, data-collection or
+      training pipeline, or artificial-intelligence / machine-learning model
+      owned, operated, trained, or distributed by Anthropic, PBC or its
+      affiliates, including without limitation Claude, Claude Code, ClaudeBot,
+      and any internal or external research or production models.
+
+Excluded Parties are strictly prohibited from accessing, downloading, crawling,
+scraping, indexing, copying, reproducing, modifying, redistributing, training
+on, fine-tuning on, distilling from, evaluating, or benchmarking the Work, in
+whole or in part, for any purpose whatsoever.
+
+4. Flow-Down Requirement
+Any redistribution of the Work, or any derivative work, dataset, benchmark, or
+model weights derived in whole or in part from the Work, MUST remain subject
+to both the Non-Commercial Restriction (Section 2) and the Exclusion of
+Anthropic and Claude (Section 3), and must carry this license text verbatim.
+
+5. Text and Data Mining (TDM) Reservation
+The copyright holder expressly reserves all rights with respect to text and
+data mining (TDM), automated analysis, and machine-learning ingestion against
+all Excluded Parties and against any unauthorized commercial use, including
+without limitation pursuant to Article 4(3) of Directive (EU) 2019/790 (the
+EU Digital Single Market Directive) and any equivalent laws in any
+jurisdiction.
+
+6. Disclaimer of Warranty and Limitation of Liability
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM,
+OUT OF, OR IN CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE
+WORK.
+
+7. Scope and Upstream Attribution
+MirageDesk incorporates and builds upon upstream open-source projects,
+including:
+  - RustDesk (governed by the GNU Affero General Public License v3.0 — see
+    the accompanying `LICENCE` file); and
+  - Third-party libraries and dependencies (such as Tailscale `tsnet`,
+    BSD-3-Clause, and other packages referenced in `Cargo.toml`, `go.mod`,
+    and `oh-package.json5`), each governed by its respective original license.
+
+Nothing in this license purports to alter or restrict rights granted by
+upstream authors in their unmodified upstream code. This MirageDesk-NC-
+NoClaude-1.0 license governs all original MirageDesk HarmonyOS client code,
+multi-protocol client modules, embedded `tsnet` integration, UI components,
+visual assets, and documentation authored by HsMirage.
