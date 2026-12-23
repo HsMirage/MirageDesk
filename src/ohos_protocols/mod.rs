@@ -46,6 +46,12 @@ pub enum ProtoCmd {
         cols: u32,
         rows: u32,
     },
+    VncSetOptions {
+        color_depth: Option<u8>,
+        compress: Option<bool>,
+        max_fps: Option<u32>,
+        view_only: Option<bool>,
+    },
     Close,
 }
 
@@ -389,6 +395,28 @@ pub fn handle_action(sid: &SessionID, action_json: &str) -> Result<(), String> {
             let cols = v.get("cols").and_then(|x| x.as_u64()).unwrap_or(80) as u32;
             let rows = v.get("rows").and_then(|x| x.as_u64()).unwrap_or(24) as u32;
             if send_cmd(sid, ProtoCmd::SshResize { cols, rows }) {
+                Ok(())
+            } else {
+                Err("session not found".to_owned())
+            }
+        }
+        "vnc_set_options" => {
+            let color_depth = v
+                .get("color_depth")
+                .and_then(|x| x.as_u64())
+                .map(|n| n as u8);
+            let compress = v.get("compress").and_then(|x| x.as_bool());
+            let max_fps = v.get("max_fps").and_then(|x| x.as_u64()).map(|n| n as u32);
+            let view_only = v.get("view_only").and_then(|x| x.as_bool());
+            if send_cmd(
+                sid,
+                ProtoCmd::VncSetOptions {
+                    color_depth,
+                    compress,
+                    max_fps,
+                    view_only,
+                },
+            ) {
                 Ok(())
             } else {
                 Err("session not found".to_owned())

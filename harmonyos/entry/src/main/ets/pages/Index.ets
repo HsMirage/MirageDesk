@@ -40,19 +40,12 @@ const OPT_ENABLE_CLIPBOARD = 'enable-clipboard';
 const OPT_ALLOW_REMOVE_WALLPAPER = 'allow-remove-wallpaper';
 
 const PREF_STORE = 'miragedesk_index';
-const PREF_KEY_RECENT = 'recent_list';
 const PREF_KEY_HOSTS = 'saved_hosts_v1';
 const PREF_KEY_TS_AUTH_KEY = 'tailscale_auth_key';
 const PREF_KEY_TS_URL = 'tailscale_control_url';
 const PREF_KEY_TS_ACCOUNT = 'ts_account_v1';
 const PREF_KEY_TS_TAILNET = 'ts_tailnet_v1';
-const RECENT_MAX = 10;
-
-class RecentEntry {
-  peerId: string = '';
-  sessionKind: number = 0;
-  remark: string = '';
-}
+const OPEN_SOURCE_REPO_URL = 'https://github.com/HsMirage/MirageDesk';
 
 class HostProfile {
   id: string = '';
@@ -73,6 +66,7 @@ class HostProfile {
   appId: string = '';
   width: number = 1280;
   height: number = 720;
+  source: string = '';
 }
 
 class TailscalePeer {
@@ -120,7 +114,6 @@ struct Index {
   @State peerIdInput: string = '';
   @State connecting: boolean = false;
   @State connectingId: string = '';
-  @State recent: RecentEntry[] = [];
   @State hosts: HostProfile[] = [];
   @State otherProto: string = 'rdp'; // 'rdp' | 'vnc' | 'ssh' | 'moonlight'
 
@@ -139,12 +132,6 @@ struct Index {
   @State rdEnableAudio: boolean = true;
   @State rdEnableClipboard: boolean = true;
   @State rdRemoveWallpaper: boolean = false;
-
-  // Quick Remark editor for Recent RustDesk entries
-  @State showRecentRemarkModal: boolean = false;
-  @State remarkRecentPeerId: string = '';
-  @State remarkRecentKind: number = 0;
-  @State remarkRecentDraft: string = '';
 
   // Add / Edit single-protocol Host Bottom Sheet
   @State showHostModal: boolean = false;
@@ -165,6 +152,7 @@ struct Index {
   @State formPin: string = '';
   @State formAppId: string = '';
   @State formRes: string = '1280x720';
+  @State formSource: string = '';
 
   // Built-in Tailscale userspace tunnel tab
   @State tsState: string = 'Stopped'; // 'Stopped' | 'Starting' | 'NeedsLogin' | 'NeedsMachineAuth' | 'Running'
@@ -288,19 +276,322 @@ struct Index {
     return Math.max(88, Math.min(baseMax, this.rootH - chromeH));
   }
 
-  private isTailscaleCgnatIp(host: string): boolean {
-    const parts = host.trim().split('.');
+  private parseIpv4Octets(host: string): number[] | null {
+    const parts = host.split('.');
     if (parts.length !== 4) {
+      return null;
+    }
+    const out: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const part = parts[i];
+      if (!/^\d+$/.test(part) || (part.length > 1 && part.startsWith('0'))) {
+        return null;
+      }
+      const n = parseInt(part, 10);
+      if (Number.isNaN(n) || n < 0 || n > 255) {
+        return null;
+      }
+      out.push(n);
+    }
+    return out;
+  }
+
+  private extractBareHost(raw: string): string {
+    let s = raw.trim();
+    if (s.startsWith('[')) {
+      const end = s.indexOf(']');
+      if (end > 1) {
+        s = s.substring(1, end);
+      }
+    } else {
+      const firstColon = s.indexOf(':');
+      if (firstColon !== -1 && firstColon === s.lastIndexOf(':')) {
+        s = s.substring(0, firstColon);
+      }
+    }
+    const zoneIdx = s.indexOf('%');
+    if (zoneIdx !== -1) {
+      s = s.substring(0, zoneIdx);
+    }
+    return s.toLowerCase();
+  }
+
+  private isPlausibleIpv6(bare: string): boolean {
+    if (bare.indexOf(':') === -1 || !/^[0-9a-f:.]+$/.test(bare)) {
       return false;
     }
-    const a = Number(parts[0]);
-    const b = Number(parts[1]);
-    const c = Number(parts[2]);
-    const d = Number(parts[3]);
-    if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c) || !Number.isInteger(d)) {
+    return bare.split(':').length >= 3;
+  }
+
+  private isTailscaleCgnatIp(host: string): boolean {
+    const v4 = this.parseIpv4Octets(this.extractBareHost(host));
+    if (v4 === null) {
       return false;
     }
-    return a === 100 && b >= 64 && b <= 127 && c >= 0 && c <= 255 && d >= 0 && d <= 255;
+    return v4[0] === 100 && v4[1] >= 64 && v4[1] <= 127;
+  }
+
+  private classifyIpv4Source(v4: number[]): string {
+    if (v4[0] === 100 && v4[1] >= 64 && v4[1] <= 127) {
+      return 'tailscale';
+    }
+    if (v4[0] === 10 ||
+      (v4[0] === 172 && v4[1] >= 16 && v4[1] <= 31) ||
+      (v4[0] === 192 && v4[1] === 168) ||
+      (v4[0] === 169 && v4[1] === 254) ||
+      v4[0] === 127) {
+      return 'lan';
+    }
+    return 'public';
+  }
+
+  private classifyNetworkSource(host: string): string {
+    const trimmed = host.trim();
+    if (trimmed.length === 0 || trimmed.indexOf('@') !== -1) {
+      return '';
+    }
+    const bare = this.extractBareHost(trimmed);
+    const v4 = this.parseIpv4Octets(bare);
+    if (v4 !== null) {
+      return this.classifyIpv4Source(v4);
+    }
+    if (this.isPlausibleIpv6(bare)) {
+      if (bare.startsWith('::ffff:')) {
+        const mapped = this.parseIpv4Octets(bare.substring(7));
+        if (mapped !== null) {
+          return this.classifyIpv4Source(mapped);
+        }
+      }
+      if (bare.startsWith('fd7a:115c:a1e0:')) {
+        return 'tailscale';
+      }
+      if (bare.startsWith('fe80:') || bare.startsWith('fc') || bare.startsWith('fd') || bare === '::1') {
+        return 'lan';
+      }
+      return 'public';
+    }
+    if (bare.endsWith('.ts.net') || bare.endsWith('.tailscale.net')) {
+      return 'tailscale';
+    }
+    if (bare === 'localhost' || bare.endsWith('.local') || bare.endsWith('.lan')) {
+      return 'lan';
+    }
+    return '';
+  }
+
+  private resolveRustDeskServerTag(peerSpec: string): string {
+    const atIdx = peerSpec.indexOf('@');
+    if (atIdx === -1) {
+      return '';
+    }
+    let server = this.extractBareHost(peerSpec.substring(atIdx + 1));
+    while (server.endsWith('.')) {
+      server = server.substring(0, server.length - 1);
+    }
+    if (server.length === 0) {
+      return '';
+    }
+    if (server === 'rustdesk.com' || server.endsWith('.rustdesk.com')) {
+      return 'official';
+    }
+    return 'custom_relay';
+  }
+
+  private resolveDeviceSource(protocol: string, host: string, storedSource: string): string {
+    const trimmed = host.trim();
+    const netSrc = this.classifyNetworkSource(trimmed);
+    if (netSrc.length > 0) {
+      return netSrc;
+    }
+    if (protocol === 'rustdesk' && trimmed.indexOf('@') !== -1) {
+      return this.resolveRustDeskServerTag(trimmed);
+    }
+    const isNumericId = protocol === 'rustdesk' && /^\d+$/.test(trimmed.replace(/\s+/g, ''));
+    if (!isNumericId && (storedSource === 'lan' || storedSource === 'tailscale' ||
+      storedSource === 'custom_relay' || storedSource === 'official' || storedSource === 'public')) {
+      return storedSource;
+    }
+    if (isNumericId && (storedSource === 'custom_relay' || storedSource === 'official')) {
+      return storedSource;
+    }
+    if (protocol === 'rustdesk') {
+      return this.hasCustomRustDeskServer() ? 'custom_relay' : 'official';
+    }
+    return 'public';
+  }
+
+  private normalizeHostKey(proto: string, host: string): string {
+    if (proto === 'rustdesk') {
+      let s = host.replace(/\s+/g, '').toLowerCase();
+      if (s.indexOf('@') === -1 && s.endsWith(':21118')) {
+        s = s.substring(0, s.length - 6);
+        if (s.startsWith('[') && s.endsWith(']') && s.length > 2) {
+          s = s.substring(1, s.length - 1);
+        }
+      }
+      return s;
+    }
+    return host.trim().toLowerCase();
+  }
+
+  private effectivePort(proto: string, port: number): number {
+    if (proto === 'rustdesk') {
+      return 0;
+    }
+    return port > 0 ? port : ProtoMeta.defaultPort(proto);
+  }
+
+  private isSameHostTarget(a: HostProfile, b: HostProfile): boolean {
+    return a.protocol === b.protocol &&
+      this.normalizeHostKey(a.protocol, a.host) === this.normalizeHostKey(b.protocol, b.host) &&
+      this.effectivePort(a.protocol, a.port) === this.effectivePort(b.protocol, b.port);
+  }
+
+  private findExistingHost(proto: string, host: string, port: number): HostProfile | undefined {
+    const key = this.normalizeHostKey(proto, host);
+    const effPort = this.effectivePort(proto, port);
+    for (let i = 0; i < this.hosts.length; i++) {
+      const h = this.hosts[i];
+      if (h.protocol === proto &&
+        this.normalizeHostKey(proto, h.host) === key &&
+        this.effectivePort(proto, h.port) === effPort) {
+        return h;
+      }
+    }
+    return undefined;
+  }
+
+  private mergeMissingFields(target: HostProfile, fallback: HostProfile): void {
+    if (target.password.length === 0 && fallback.password.length > 0) {
+      target.password = fallback.password;
+    }
+    if (target.passphrase.length === 0 && fallback.passphrase.length > 0) {
+      target.passphrase = fallback.passphrase;
+    }
+    if (target.privateKey.length === 0 && fallback.privateKey.length > 0) {
+      target.privateKey = fallback.privateKey;
+    }
+    if (target.remark.length === 0 && fallback.remark.length > 0) {
+      target.remark = fallback.remark;
+    }
+    if (target.username.length === 0 && fallback.username.length > 0) {
+      target.username = fallback.username;
+    }
+    if (target.domain.length === 0 && fallback.domain.length > 0) {
+      target.domain = fallback.domain;
+    }
+    if (target.source.length === 0 && fallback.source.length > 0) {
+      target.source = fallback.source;
+    }
+    if (target.startupCmd.length === 0 && fallback.startupCmd.length > 0) {
+      target.startupCmd = fallback.startupCmd;
+    }
+    if (target.rdpShell.length === 0 && fallback.rdpShell.length > 0) {
+      target.rdpShell = fallback.rdpShell;
+    }
+    if (target.rdpWorkDir.length === 0 && fallback.rdpWorkDir.length > 0) {
+      target.rdpWorkDir = fallback.rdpWorkDir;
+    }
+    if (target.pin.length === 0 && fallback.pin.length > 0) {
+      target.pin = fallback.pin;
+    }
+    if (target.appId.length === 0 && fallback.appId.length > 0) {
+      target.appId = fallback.appId;
+    }
+  }
+
+  private deduplicateHosts(list: HostProfile[]): HostProfile[] {
+    const kept: HostProfile[] = [];
+    const seen = new Map<string, HostProfile>();
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const key = `${item.protocol}|${this.normalizeHostKey(item.protocol, item.host)}|${this.effectivePort(item.protocol, item.port)}`;
+      const existing = seen.get(key);
+      if (existing !== undefined) {
+        this.mergeMissingFields(existing, item);
+      } else {
+        seen.set(key, item);
+        kept.push(item);
+      }
+    }
+    return kept;
+  }
+
+  private sourceBadgeLabel(source: string): Resource {
+    if (source === 'lan') {
+      return $r('app.string.device_source_lan');
+    }
+    if (source === 'tailscale') {
+      return $r('app.string.device_source_tailscale');
+    }
+    if (source === 'custom_relay') {
+      return $r('app.string.device_source_custom_relay');
+    }
+    if (source === 'official') {
+      return $r('app.string.device_source_official');
+    }
+    return $r('app.string.device_source_public');
+  }
+
+  private sourceBadgeIcon(source: string): string {
+    if (source === 'lan') {
+      return 'wifi';
+    }
+    if (source === 'tailscale') {
+      return 'nav_tailscale';
+    }
+    if (source === 'custom_relay') {
+      return 'server';
+    }
+    return 'globe';
+  }
+
+  private sourceBadgeFg(source: string): string {
+    if (source === 'lan') {
+      return '#0F766E';
+    }
+    if (source === 'tailscale') {
+      return '#3730A3';
+    }
+    if (source === 'custom_relay') {
+      return '#B45309';
+    }
+    if (source === 'official') {
+      return '#0369A1';
+    }
+    return '#52525B';
+  }
+
+  private sourceBadgeBg(source: string): string {
+    if (source === 'lan') {
+      return '#ECFDF5';
+    }
+    if (source === 'tailscale') {
+      return '#EEF2FF';
+    }
+    if (source === 'custom_relay') {
+      return '#FFFBEB';
+    }
+    if (source === 'official') {
+      return '#F0F9FF';
+    }
+    return '#F4F4F5';
+  }
+
+  private sourceBadgeBorder(source: string): string {
+    if (source === 'lan') {
+      return '#A7F3D0';
+    }
+    if (source === 'tailscale') {
+      return '#C7D2FE';
+    }
+    if (source === 'custom_relay') {
+      return '#FDE68A';
+    }
+    if (source === 'official') {
+      return '#BAE6FD';
+    }
+    return '#E4E4E7';
   }
 
   onPageShow(): void {
@@ -457,25 +748,6 @@ struct Index {
       this.tsAccount = p.getSync(PREF_KEY_TS_ACCOUNT, '') as string;
       this.tsTailnet = p.getSync(PREF_KEY_TS_TAILNET, '') as string;
 
-      const rawRecent = p.getSync(PREF_KEY_RECENT, '') as string;
-      const list: RecentEntry[] = [];
-      for (const it of parseJsonArray(rawRecent)) {
-        const peerId = evStr(it['peerId']);
-        if (peerId.length === 0) {
-          continue;
-        }
-        const e = new RecentEntry();
-        e.peerId = peerId;
-        e.sessionKind = evBool(it['isFileTransfer']) ? SESSION_KIND_FILE_TRANSFER
-          : evNum(it['sessionKind']);
-        if (e.sessionKind < 0 || e.sessionKind > 2) {
-          e.sessionKind = SESSION_KIND_CONTROL;
-        }
-        e.remark = evStr(it['remark']);
-        list.push(e);
-      }
-      this.recent = list.slice(0, RECENT_MAX);
-
       const rawHosts = p.getSync(PREF_KEY_HOSTS, '') as string;
       const hlist: HostProfile[] = [];
       for (const it of parseJsonArray(rawHosts)) {
@@ -502,20 +774,18 @@ struct Index {
         hp.appId = evStr(it['appId']);
         hp.width = evNum(it['width']) || 1280;
         hp.height = evNum(it['height']) || 720;
+        hp.source = evStr(it['source']);
         hlist.push(hp);
       }
-      this.hosts = hlist;
+      const deduped = this.deduplicateHosts(hlist);
+      this.hosts = deduped;
+      if (deduped.length < hlist.length) {
+        hilog.info(LOG_DOMAIN, TAG, 'deduplicated %{public}d saved hosts', hlist.length - deduped.length);
+        this.saveHosts();
+      }
     }).catch((e: BusinessError) => {
       hilog.warn(LOG_DOMAIN, TAG, 'load prefs failed: %{public}s', `${e}`);
     });
-  }
-
-  private saveRecent(): void {
-    if (this.recentStore === undefined) {
-      return;
-    }
-    this.recentStore.putSync(PREF_KEY_RECENT, JSON.stringify(this.recent));
-    this.recentStore.flush();
   }
 
   private saveHosts(): void {
@@ -548,7 +818,7 @@ struct Index {
 
   private hostSubtitle(hp: HostProfile): string {
     if (hp.protocol === 'rustdesk') {
-      return `ID: ${hp.host}`;
+      return hp.host;
     }
     if (hp.protocol === 'rdp') {
       const addr = hp.username.length > 0 ? `${hp.username}@${hp.host}:${hp.port}` : `${hp.host}:${hp.port}`;
@@ -569,7 +839,26 @@ struct Index {
   }
 
   private openNewHostModal(proto: string, prefillName: string, prefillHost: string,
-                           prefillPort: string = '', prefillUser: string = ''): void {
+                           prefillPort: string = '', prefillUser: string = '',
+                           prefillSource: string = ''): void {
+    const trimmedPrefillHost = prefillHost.trim();
+    if (trimmedPrefillHost.length > 0) {
+      const parsedPort = parseInt(prefillPort.trim(), 10);
+      const effPort = Number.isNaN(parsedPort) || parsedPort <= 0
+        ? ProtoMeta.defaultPort(proto)
+        : parsedPort;
+      const existing = this.findExistingHost(proto, trimmedPrefillHost, effPort);
+      if (existing !== undefined) {
+        this.openEditHostModal(existing);
+        if (existing.source.length === 0 && prefillSource.length > 0) {
+          this.formSource = prefillSource;
+        }
+        if (prefillName.trim().length > 0 && (existing.name.length === 0 || existing.name === existing.host)) {
+          this.formName = prefillName.trim();
+        }
+        return;
+      }
+    }
     this.editHostId = '';
     this.formProto = proto;
     this.formName = prefillName;
@@ -589,6 +878,7 @@ struct Index {
     this.formPin = '';
     this.formAppId = '';
     this.formRes = this.ctrlDefaultRdpRes;
+    this.formSource = prefillSource;
     this.showHostModal = true;
   }
 
@@ -610,31 +900,8 @@ struct Index {
     this.formPin = hp.pin;
     this.formAppId = hp.appId;
     this.formRes = `${hp.width}x${hp.height}`;
+    this.formSource = hp.source;
     this.showHostModal = true;
-  }
-
-  private openRecentRemarkModal(r: RecentEntry): void {
-    this.remarkRecentPeerId = r.peerId;
-    this.remarkRecentKind = r.sessionKind;
-    this.remarkRecentDraft = r.remark;
-    this.showRecentRemarkModal = true;
-  }
-
-  private saveRecentRemark(): void {
-    const trimmed = this.remarkRecentDraft.trim();
-    this.recent = this.recent.map((it: RecentEntry): RecentEntry => {
-      if (it.peerId === this.remarkRecentPeerId) {
-        const copy = new RecentEntry();
-        copy.peerId = it.peerId;
-        copy.sessionKind = it.sessionKind;
-        copy.remark = trimmed;
-        return copy;
-      }
-      return it;
-    });
-    this.saveRecent();
-    this.showRecentRemarkModal = false;
-    promptAction.showToast({ message: $r('app.string.remark_saved'), duration: 1500 });
   }
 
   private saveHostFromModal(connectAfter: boolean): void {
@@ -643,11 +910,12 @@ struct Index {
       promptAction.showToast({ message: $r('app.string.device_host'), duration: 1800 });
       return;
     }
+    const cleanHost = this.formProto === 'rustdesk' ? hostVal.replace(/\s+/g, '') : hostVal;
     const hp = new HostProfile();
     hp.id = this.editHostId.length > 0 ? this.editHostId : `h_${Date.now()}`;
     hp.protocol = this.formProto;
-    hp.host = hostVal;
-    hp.name = this.formName.trim().length > 0 ? this.formName.trim() : hostVal;
+    hp.host = cleanHost;
+    hp.name = this.formName.trim().length > 0 ? this.formName.trim() : cleanHost;
     hp.remark = this.formRemark.trim();
     const parsedPort = parseInt(this.formPort.trim(), 10);
     hp.port = Number.isNaN(parsedPort) || parsedPort <= 0
@@ -663,6 +931,7 @@ struct Index {
     hp.rdpWorkDir = this.formRdpWorkDir.trim();
     hp.pin = this.formPin.trim();
     hp.appId = this.formAppId.trim();
+    hp.source = this.resolveDeviceSource(hp.protocol, hp.host, this.formSource);
     if (this.formRes === '2560x1440') {
       hp.width = 2560;
       hp.height = 1440;
@@ -677,13 +946,51 @@ struct Index {
       hp.height = 720;
     }
 
-    const updated = this.hosts.filter((it: HostProfile): boolean => it.id !== hp.id);
+    let dup: HostProfile | undefined = undefined;
+    for (let i = 0; i < this.hosts.length; i++) {
+      const it = this.hosts[i];
+      if (it.id !== hp.id && this.isSameHostTarget(it, hp)) {
+        dup = it;
+        break;
+      }
+    }
+    if (dup !== undefined) {
+      if (this.editHostId.length === 0) {
+        hp.id = dup.id;
+      }
+      this.mergeMissingFields(hp, dup);
+    }
+
+    const updated = this.hosts.filter((it: HostProfile): boolean => {
+      return it.id !== hp.id && !this.isSameHostTarget(it, hp);
+    });
     updated.unshift(hp);
     this.hosts = updated;
     this.saveHosts();
     this.showHostModal = false;
     if (connectAfter) {
       this.connectHostProfile(hp);
+    }
+  }
+
+  private promoteHostById(id: string): void {
+    if (id.length === 0 || this.hosts.length <= 1 || this.hosts[0].id === id) {
+      return;
+    }
+    let found: HostProfile | undefined = undefined;
+    const rest: HostProfile[] = [];
+    for (let i = 0; i < this.hosts.length; i++) {
+      const it = this.hosts[i];
+      if (found === undefined && it.id === id) {
+        found = it;
+      } else {
+        rest.push(it);
+      }
+    }
+    if (found !== undefined) {
+      rest.unshift(found);
+      this.hosts = rest;
+      this.saveHosts();
     }
   }
 
@@ -695,7 +1002,7 @@ struct Index {
   private connectHostProfile(hp: HostProfile): void {
     if (hp.protocol === 'rustdesk') {
       this.peerIdInput = hp.host;
-      this.connectRustDesk(SESSION_KIND_CONTROL, hp.password);
+      this.connectRustDesk(SESSION_KIND_CONTROL, hp.password, hp.id);
       return;
     }
     if (this.connecting) {
@@ -765,6 +1072,7 @@ struct Index {
       promptAction.showToast({ message: $r('app.string.create_session_failed'), duration: 2500 });
       return;
     }
+    this.promoteHostById(hp.id);
     if (hp.protocol === 'ssh') {
       const tp = new TerminalParams();
       tp.uuid = uuid;
@@ -830,12 +1138,56 @@ struct Index {
     return false;
   }
 
+  private lanDeviceTargetHost(dev: LanDiscoveredHost): string {
+    if (this.formProto === 'rustdesk') {
+      if (dev.port > 0 && dev.port !== 21118) {
+        const ipPart = dev.ip.indexOf(':') !== -1 ? `[${dev.ip}]` : dev.ip;
+        return `${ipPart}:${dev.port}`;
+      }
+      return dev.ip;
+    }
+    return dev.ip;
+  }
+
+  private isLanDeviceSelected(dev: LanDiscoveredHost): boolean {
+    const target = this.lanDeviceTargetHost(dev);
+    if (this.formProto === 'rustdesk') {
+      return this.normalizeHostKey('rustdesk', this.formHost) ===
+        this.normalizeHostKey('rustdesk', target);
+    }
+    if (this.formHost.trim().toLowerCase() !== target.trim().toLowerCase()) {
+      return false;
+    }
+    if (dev.port <= 0) {
+      return true;
+    }
+    const parsedPort = parseInt(this.formPort.trim(), 10);
+    const effFormPort = Number.isNaN(parsedPort) || parsedPort <= 0
+      ? ProtoMeta.defaultPort(this.formProto)
+      : parsedPort;
+    return effFormPort === dev.port;
+  }
+
   private fillFormFromLanDevice(dev: LanDiscoveredHost): void {
+    const target = this.lanDeviceTargetHost(dev);
+    if (this.editHostId.length === 0) {
+      const effPort = dev.port > 0 ? dev.port : ProtoMeta.defaultPort(this.formProto);
+      const existing = this.findExistingHost(this.formProto, target, effPort);
+      if (existing !== undefined) {
+        this.openEditHostModal(existing);
+        this.formSource = 'lan';
+        if (dev.name.trim().length > 0 && (existing.name.length === 0 || existing.name === existing.host)) {
+          this.formName = dev.name;
+        }
+        return;
+      }
+    }
     this.formName = dev.name;
-    this.formHost = (this.formProto === 'rustdesk' && dev.peerId.length > 0) ? dev.peerId : dev.ip;
+    this.formHost = target;
     if (this.formProto !== 'rustdesk' && dev.port > 0) {
       this.formPort = `${dev.port}`;
     }
+    this.formSource = 'lan';
   }
 
   private scanLan(scope: string): void {
@@ -1097,6 +1449,19 @@ struct Index {
     });
   }
 
+  private openOpenSourceRepo(): void {
+    const ctx = getContext(this) as common.UIAbilityContext;
+    ctx.startAbility({
+      action: 'ohos.want.action.viewData',
+      entities: ['entity.system.browsable'],
+      uri: OPEN_SOURCE_REPO_URL,
+    }).catch((e: BusinessError) => {
+      hilog.warn(LOG_DOMAIN, TAG, 'open open-source url failed: %{public}s', `${e}`);
+      this.copyText(OPEN_SOURCE_REPO_URL);
+      promptAction.showToast({ message: $r('app.string.about_open_source_copied'), duration: 2200 });
+    });
+  }
+
   private tsStatusLabel(): ResourceStr {
     if (this.tsRunning && this.tsLocalIp.length > 0) {
       return this.tsLocalIp;
@@ -1181,34 +1546,7 @@ struct Index {
     }
   }
 
-  private addRecent(peerId: string, sessionKind: number): void {
-    let existingRemark = '';
-    for (const r of this.recent) {
-      if (r.peerId === peerId && r.remark.length > 0) {
-        existingRemark = r.remark;
-        break;
-      }
-    }
-    const kept = this.recent.filter((r: RecentEntry): boolean => {
-      return !(r.peerId === peerId && r.sessionKind === sessionKind);
-    });
-    const e = new RecentEntry();
-    e.peerId = peerId;
-    e.sessionKind = sessionKind;
-    e.remark = existingRemark;
-    kept.unshift(e);
-    this.recent = kept.slice(0, RECENT_MAX);
-    this.saveRecent();
-  }
-
-  private removeRecent(r: RecentEntry): void {
-    this.recent = this.recent.filter((e: RecentEntry): boolean => {
-      return !(e.peerId === r.peerId && e.sessionKind === r.sessionKind);
-    });
-    this.saveRecent();
-  }
-
-  private connectRustDesk(sessionKind: number, password: string = ''): void {
+  private connectRustDesk(sessionKind: number, password: string = '', hostId: string = ''): void {
     const pid = this.peerIdInput.replace(/\s+/g, '');
     if (pid.length === 0) {
       promptAction.showToast({ message: $r('app.string.input_peer_id'), duration: 2000 });
@@ -1225,7 +1563,14 @@ struct Index {
       promptAction.showToast({ message: $r('app.string.create_session_failed'), duration: 3000 });
       return;
     }
-    this.addRecent(pid, sessionKind);
+    if (hostId.length > 0) {
+      this.promoteHostById(hostId);
+    } else {
+      const matched = this.findExistingHost('rustdesk', pid, 0);
+      if (matched !== undefined) {
+        this.promoteHostById(matched.id);
+      }
+    }
     const url = sessionKind === SESSION_KIND_FILE_TRANSFER ? 'pages/FileTransferPage'
       : 'pages/RemotePage';
     const params = new SessionParams();
@@ -1248,14 +1593,46 @@ struct Index {
   // ------------------------------------------------------------------
 
   @Builder
-  HostCard(hp: HostProfile) {
-    Row({ space: 12 }) {
-      MirageProtoBadge({
-        protoKey: hp.protocol,
-        boxSize: 42,
-        glyphSize: 21,
-        radius: 13
+  DeviceSourceBadge(source: string) {
+    Row({ space: 2.5 }) {
+      MirageIcon({
+        name: this.sourceBadgeIcon(source),
+        iconSize: 9,
+        color: this.sourceBadgeFg(source),
+        paperColor: this.sourceBadgeBg(source),
+        active: source === 'tailscale'
       })
+      Text(this.sourceBadgeLabel(source))
+        .fontSize(9.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.sourceBadgeFg(source))
+        .maxLines(1)
+    }
+    .padding({ left: 4, right: 5, top: 1.5, bottom: 1.5 })
+    .borderRadius(5)
+    .backgroundColor(this.sourceBadgeBg(source))
+    .border({ width: 0.6, color: this.sourceBadgeBorder(source) })
+    .alignItems(VerticalAlign.Center)
+    .flexShrink(0)
+  }
+
+  @Builder
+  HostCard(hp: HostProfile) {
+    Row({ space: 8 }) {
+      Stack() {
+        MirageIcon({
+          name: hp.protocol,
+          iconSize: 16,
+          color: ProtoMeta.color(hp.protocol),
+          paperColor: ProtoMeta.softBg(hp.protocol)
+        })
+      }
+      .width(32)
+      .height(32)
+      .borderRadius(9)
+      .backgroundColor(ProtoMeta.softBg(hp.protocol))
+      .border({ width: 0.6, color: AppColors.BORDER })
+      .flexShrink(0)
 
       Column({ space: 3 }) {
         Text(hp.name)
@@ -1264,17 +1641,24 @@ struct Index {
           .fontColor(AppColors.TEXT_PRIMARY)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.hostSubtitle(hp))
-          .fontSize(12)
-          .fontColor(AppColors.TEXT_MUTED)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+        Row({ space: 5 }) {
+          this.DeviceSourceBadge(this.resolveDeviceSource(hp.protocol, hp.host, hp.source))
+          Text(this.hostSubtitle(hp))
+            .fontSize(11)
+            .fontColor(AppColors.TEXT_MUTED)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
         if (hp.remark.length > 0) {
           Text(hp.remark)
-            .fontSize(11)
+            .fontSize(10)
             .fontColor(ProtoMeta.color(hp.protocol))
-            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-            .borderRadius(6)
+            .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+            .borderRadius(5)
             .backgroundColor(ProtoMeta.softBg(hp.protocol))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1286,143 +1670,48 @@ struct Index {
         this.connectHostProfile(hp);
       })
 
-      if (hp.protocol === 'rustdesk') {
+      Row({ space: 4 }) {
+        if (hp.protocol === 'rustdesk') {
+          MirageIconBtn({
+            iconName: 'folder',
+            boxSize: 28,
+            glyphSize: 13,
+            radius: 8,
+            tone: 'soft',
+            onTap: (): void => {
+              this.peerIdInput = hp.host;
+              this.connectRustDesk(SESSION_KIND_FILE_TRANSFER, hp.password, hp.id);
+            }
+          })
+        }
+
         MirageIconBtn({
-          iconName: 'folder',
-          boxSize: 34,
-          glyphSize: 16,
-          radius: 10,
-          tone: 'soft',
+          iconName: 'edit',
+          boxSize: 28,
+          glyphSize: 13,
+          radius: 8,
+          tone: 'subtle',
           onTap: (): void => {
-            this.peerIdInput = hp.host;
-            this.connectRustDesk(SESSION_KIND_FILE_TRANSFER, hp.password);
+            this.openEditHostModal(hp);
+          }
+        })
+
+        MirageIconBtn({
+          iconName: 'trash',
+          boxSize: 28,
+          glyphSize: 13,
+          radius: 8,
+          tone: 'danger',
+          onTap: (): void => {
+            this.removeHost(hp);
           }
         })
       }
-
-      MirageIconBtn({
-        iconName: 'edit',
-        boxSize: 34,
-        glyphSize: 16,
-        radius: 10,
-        tone: 'subtle',
-        onTap: (): void => {
-          this.openEditHostModal(hp);
-        }
-      })
-
-      MirageIconBtn({
-        iconName: 'trash',
-        boxSize: 34,
-        glyphSize: 16,
-        radius: 10,
-        tone: 'danger',
-        onTap: (): void => {
-          this.removeHost(hp);
-        }
-      })
+      .flexShrink(0)
     }
     .width('100%')
-    .padding({ left: 12, right: 12, top: 12, bottom: 12 })
-    .borderRadius(16)
-    .backgroundColor(AppColors.BG_CARD)
-    .border({ width: 0.5, color: AppColors.BORDER })
-  }
-
-  @Builder
-  RecentRustDeskSection() {
-    if (this.recent.length > 0) {
-      Column({ space: 8 }) {
-        Text($r('app.string.recent_connections'))
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(AppColors.TEXT_SECONDARY)
-          .width('100%')
-          .padding({ left: 2 })
-
-        Column() {
-          ForEach(this.recent, (r: RecentEntry, idx: number) => {
-            Column() {
-              if (idx > 0) {
-                Divider().color(AppColors.DIVIDER).margin({ left: 14, right: 14 })
-              }
-              Row({ space: 10 }) {
-                Stack() {
-                  MirageIcon({
-                    name: r.sessionKind === SESSION_KIND_FILE_TRANSFER
-                      ? 'folder'
-                      : (r.sessionKind === SESSION_KIND_VIEW_CAMERA ? 'eye' : 'rustdesk'),
-                    iconSize: 17,
-                    color: AppColors.BRAND,
-                    paperColor: AppColors.BRAND_SOFT
-                  })
-                }
-                .width(34)
-                .height(34)
-                .borderRadius(10)
-                .backgroundColor(AppColors.BRAND_SOFT)
-                .border({ width: 0.6, color: AppColors.BORDER })
-
-                Column({ space: 2 }) {
-                  Row({ space: 6 }) {
-                    Text(r.remark.length > 0 ? r.remark : r.peerId)
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(AppColors.TEXT_PRIMARY)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  }
-                  Text(r.remark.length > 0
-                    ? `ID: ${r.peerId}`
-                    : (r.sessionKind === SESSION_KIND_FILE_TRANSFER
-                      ? $r('app.string.file_transfer')
-                      : (r.sessionKind === SESSION_KIND_VIEW_CAMERA
-                        ? $r('app.string.view_camera') : $r('app.string.remote_control'))))
-                    .fontSize(11)
-                    .fontColor(AppColors.TEXT_MUTED)
-                    .maxLines(1)
-                }
-                .alignItems(HorizontalAlign.Start)
-                .layoutWeight(1)
-                .onClick(() => {
-                  this.peerIdInput = r.peerId;
-                  this.connectRustDesk(r.sessionKind);
-                })
-
-                MirageIconBtn({
-                  iconName: 'edit',
-                  boxSize: 30,
-                  glyphSize: 14,
-                  radius: 9,
-                  tone: 'subtle',
-                  onTap: (): void => {
-                    this.openRecentRemarkModal(r);
-                  }
-                })
-
-                MirageIconBtn({
-                  iconName: 'close',
-                  boxSize: 30,
-                  glyphSize: 13,
-                  radius: 15,
-                  tone: 'subtle',
-                  onTap: (): void => {
-                    this.removeRecent(r);
-                  }
-                })
-              }
-              .width('100%')
-              .padding({ left: 12, right: 10, top: 10, bottom: 10 })
-            }
-          }, (r: RecentEntry) => `${r.peerId}_${r.sessionKind}_${r.remark}`)
-        }
-        .width('100%')
-        .borderRadius(16)
-        .backgroundColor(AppColors.BG_CARD)
-        .border({ width: 0.5, color: AppColors.BORDER })
-      }
-      .width('100%')
-    }
+    .padding({ left: 10, right: 10, top: 10, bottom: 10 })
+    .alignItems(VerticalAlign.Center)
   }
 
   // ------------------------------------------------------------------
@@ -1489,19 +1778,25 @@ struct Index {
         .width('100%')
 
         if (this.hostsByProto('rustdesk').length > 0) {
-          Column({ space: 10 }) {
-            ForEach(this.hostsByProto('rustdesk'), (hp: HostProfile) => {
-              this.HostCard(hp)
-            }, (hp: HostProfile) => `${hp.id}_${hp.name}_${hp.remark}_${hp.host}`)
+          Column() {
+            ForEach(this.hostsByProto('rustdesk'), (hp: HostProfile, idx: number) => {
+              Column() {
+                if (idx > 0) {
+                  Divider().color(AppColors.DIVIDER).margin({ left: 12, right: 12 })
+                }
+                this.HostCard(hp)
+              }
+            }, (hp: HostProfile, idx: number) => `${idx === 0 ? '0' : '1'}_${hp.id}_${hp.name}_${hp.remark}_${hp.host}_${hp.source}_${this.hasCustomRustDeskServer() ? '1' : '0'}`)
           }
           .width('100%')
-        } else if (this.recent.length === 0) {
+          .borderRadius(16)
+          .backgroundColor(AppColors.BG_CARD)
+          .border({ width: 0.5, color: AppColors.BORDER })
+        } else {
           this.ProtoEmptyCard('rustdesk', $r('app.string.rustdesk_empty_hint'))
         }
       }
       .width('100%')
-
-      this.RecentRustDeskSection()
     }
     .width('100%')
   }
@@ -1528,12 +1823,20 @@ struct Index {
       if (this.hostsByProto('rdp').length === 0) {
         this.ProtoEmptyCard('rdp', $r('app.string.rdp_empty_hint'))
       } else {
-        Column({ space: 10 }) {
-          ForEach(this.hostsByProto('rdp'), (hp: HostProfile) => {
-            this.HostCard(hp)
-          }, (hp: HostProfile) => `${hp.id}_${hp.name}_${hp.remark}_${hp.host}_${hp.port}_${hp.width}`)
+        Column() {
+          ForEach(this.hostsByProto('rdp'), (hp: HostProfile, idx: number) => {
+            Column() {
+              if (idx > 0) {
+                Divider().color(AppColors.DIVIDER).margin({ left: 12, right: 12 })
+              }
+              this.HostCard(hp)
+            }
+          }, (hp: HostProfile, idx: number) => `${idx === 0 ? '0' : '1'}_${hp.id}_${hp.name}_${hp.remark}_${hp.host}_${hp.port}_${hp.width}_${hp.source}`)
         }
         .width('100%')
+        .borderRadius(16)
+        .backgroundColor(AppColors.BG_CARD)
+        .border({ width: 0.5, color: AppColors.BORDER })
       }
     }
     .width('100%')
@@ -1561,12 +1864,20 @@ struct Index {
       if (this.hostsByProto('ssh').length === 0) {
         this.ProtoEmptyCard('ssh', $r('app.string.ssh_empty_hint'))
       } else {
-        Column({ space: 10 }) {
-          ForEach(this.hostsByProto('ssh'), (hp: HostProfile) => {
-            this.HostCard(hp)
-          }, (hp: HostProfile) => `${hp.id}_${hp.name}_${hp.remark}_${hp.host}_${hp.port}_${hp.username}`)
+        Column() {
+          ForEach(this.hostsByProto('ssh'), (hp: HostProfile, idx: number) => {
+            Column() {
+              if (idx > 0) {
+                Divider().color(AppColors.DIVIDER).margin({ left: 12, right: 12 })
+              }
+              this.HostCard(hp)
+            }
+          }, (hp: HostProfile, idx: number) => `${idx === 0 ? '0' : '1'}_${hp.id}_${hp.name}_${hp.remark}_${hp.host}_${hp.port}_${hp.username}_${hp.source}`)
         }
         .width('100%')
+        .borderRadius(16)
+        .backgroundColor(AppColors.BG_CARD)
+        .border({ width: 0.5, color: AppColors.BORDER })
       }
     }
     .width('100%')
@@ -1594,12 +1905,20 @@ struct Index {
       if (this.hostsByProto('vnc').length === 0) {
         this.ProtoEmptyCard('vnc', $r('app.string.vnc_proto_hint'))
       } else {
-        Column({ space: 10 }) {
-          ForEach(this.hostsByProto('vnc'), (hp: HostProfile) => {
-            this.HostCard(hp)
-          }, (hp: HostProfile) => `${hp.id}_${hp.name}_${hp.remark}_${hp.host}_${hp.port}`)
+        Column() {
+          ForEach(this.hostsByProto('vnc'), (hp: HostProfile, idx: number) => {
+            Column() {
+              if (idx > 0) {
+                Divider().color(AppColors.DIVIDER).margin({ left: 12, right: 12 })
+              }
+              this.HostCard(hp)
+            }
+          }, (hp: HostProfile, idx: number) => `${idx === 0 ? '0' : '1'}_${hp.id}_${hp.name}_${hp.remark}_${hp.host}_${hp.port}_${hp.source}`)
         }
         .width('100%')
+        .borderRadius(16)
+        .backgroundColor(AppColors.BG_CARD)
+        .border({ width: 0.5, color: AppColors.BORDER })
       }
     }
     .width('100%')
@@ -1627,12 +1946,20 @@ struct Index {
       if (this.hostsByProto('moonlight').length === 0) {
         this.ProtoEmptyCard('moonlight', $r('app.string.moonlight_proto_hint'))
       } else {
-        Column({ space: 10 }) {
-          ForEach(this.hostsByProto('moonlight'), (hp: HostProfile) => {
-            this.HostCard(hp)
-          }, (hp: HostProfile) => `${hp.id}_${hp.name}_${hp.remark}_${hp.host}_${hp.port}`)
+        Column() {
+          ForEach(this.hostsByProto('moonlight'), (hp: HostProfile, idx: number) => {
+            Column() {
+              if (idx > 0) {
+                Divider().color(AppColors.DIVIDER).margin({ left: 12, right: 12 })
+              }
+              this.HostCard(hp)
+            }
+          }, (hp: HostProfile, idx: number) => `${idx === 0 ? '0' : '1'}_${hp.id}_${hp.name}_${hp.remark}_${hp.host}_${hp.port}_${hp.source}`)
         }
         .width('100%')
+        .borderRadius(16)
+        .backgroundColor(AppColors.BG_CARD)
+        .border({ width: 0.5, color: AppColors.BORDER })
       }
     }
     .width('100%')
@@ -2181,7 +2508,7 @@ struct Index {
                   .width('100%')
 
                   Row({ space: 6 }) {
-                    ForEach(['rdp', 'ssh', 'vnc', 'rustdesk', 'moonlight'], (p: string) => {
+                    ForEach(['rustdesk', 'rdp', 'ssh', 'vnc', 'moonlight'], (p: string) => {
                       Column({ space: 2 }) {
                         MirageIcon({
                           name: p,
@@ -2201,7 +2528,7 @@ struct Index {
                       .backgroundColor(ProtoMeta.softBg(p))
                       .border({ width: 0.6, color: AppColors.BORDER })
                       .onClick(() => {
-                        this.openNewHostModal(p, peer.hostname, peer.ipv4.length > 0 ? peer.ipv4 : peer.ipv6);
+                        this.openNewHostModal(p, peer.hostname, peer.ipv4.length > 0 ? peer.ipv4 : peer.ipv6, '', '', 'tailscale');
                       })
                     }, (p: string) => p)
                   }
@@ -2488,6 +2815,23 @@ struct Index {
                 openMiitBeian(getContext(this) as common.UIAbilityContext);
               })
             }
+            Row() {
+              Text($r('app.string.about_open_source'))
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(AppColors.TEXT_PRIMARY)
+              Blank()
+              Text('github.com/HsMirage/MirageDesk ›')
+                .fontSize(12)
+                .fontColor(AppColors.BRAND)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .width('100%')
+            .padding({ top: 4, bottom: 2 })
+            .onClick(() => {
+              this.openOpenSourceRepo();
+            })
           }
           .width('100%')
           .padding(16)
@@ -2578,89 +2922,6 @@ struct Index {
       }
       .width('100%')
       .height('100%')
-
-      // 1) Quick Remark Editor Sheet for Recent RustDesk IDs
-      if (this.showRecentRemarkModal) {
-        Column() {
-          Column()
-            .layoutWeight(1)
-            .width('100%')
-            .onClick(() => {
-              this.showRecentRemarkModal = false;
-            })
-          Column({ space: 12 }) {
-            MirageSheetHandle({ dark: false })
-            Row() {
-              Column({ space: 2 }) {
-                Text($r('app.string.edit_remark_title'))
-                  .fontSize(17)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(AppColors.TEXT_PRIMARY)
-                Text(`RustDesk ID: ${this.remarkRecentPeerId}`)
-                  .fontSize(12)
-                  .fontColor(AppColors.TEXT_MUTED)
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-
-              MirageIconBtn({
-                iconName: 'close',
-                boxSize: 30,
-                glyphSize: 14,
-                radius: 15,
-                tone: 'subtle',
-                onTap: (): void => {
-                  this.showRecentRemarkModal = false;
-                }
-              })
-            }
-            .width('100%')
-
-            TextInput({ placeholder: $r('app.string.device_remark'), text: this.remarkRecentDraft })
-              .height(44)
-              .fontSize(14)
-              .backgroundColor(AppColors.BG_INPUT)
-              .borderRadius(12)
-              .onChange((v: string) => {
-                this.remarkRecentDraft = v;
-              })
-              .onSubmit(() => {
-                this.saveRecentRemark();
-              })
-
-            Row({ space: 10 }) {
-              MirageActionBtn({
-                label: $r('app.string.cancel'),
-                tone: 'neutral',
-                btnHeight: 42,
-                btnRadius: 12,
-                onTap: (): void => {
-                  this.showRecentRemarkModal = false;
-                }
-              })
-                .layoutWeight(1)
-              MirageActionBtn({
-                label: $r('app.string.save'),
-                tone: 'primary',
-                btnHeight: 42,
-                btnRadius: 12,
-                onTap: (): void => {
-                  this.saveRecentRemark();
-                }
-              })
-                .layoutWeight(1.4)
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .padding({ left: 18, right: 18, top: this.kbOpen ? 10 : 16, bottom: this.kbOpen ? 12 : 26 })
-          .borderRadius({ topLeft: 24, topRight: 24 })
-          .backgroundColor(AppColors.BG_CARD)
-        }
-        .width('100%')
-        .height('100%')
-        .backgroundColor('rgba(0,0,0,0.45)')
-      }
 
       // 2) Protocol-Specific Settings Sheet (all 5 protocols: RustDesk / RDP / VNC / SSH / Moonlight)
       if (this.showProtoSettingsModal) {
@@ -3528,7 +3789,7 @@ struct Index {
                             .alignItems(HorizontalAlign.Start).layoutWeight(1)
 
                             MirageIcon({
-                              name: this.formHost === ((this.formProto === 'rustdesk' && dev.peerId.length > 0) ? dev.peerId : dev.ip)
+                              name: this.isLanDeviceSelected(dev)
                                 ? 'check_circle'
                                 : 'plus_circle',
                               iconSize: 18,
@@ -3541,14 +3802,14 @@ struct Index {
                           .borderRadius(10)
                           .backgroundColor(AppColors.BG_CARD)
                           .border({
-                            width: this.formHost === ((this.formProto === 'rustdesk' && dev.peerId.length > 0) ? dev.peerId : dev.ip) ? 1.2 : 0.5,
-                            color: this.formHost === ((this.formProto === 'rustdesk' && dev.peerId.length > 0) ? dev.peerId : dev.ip)
+                            width: this.isLanDeviceSelected(dev) ? 1.2 : 0.5,
+                            color: this.isLanDeviceSelected(dev)
                               ? ProtoMeta.color(this.formProto) : AppColors.BORDER
                           })
                           .onClick(() => {
                             this.fillFormFromLanDevice(dev);
                           })
-                        }, (dev: LanDiscoveredHost) => `modal_${this.formProto}_${dev.ip}_${dev.peerId}`)
+                        }, (dev: LanDiscoveredHost) => `modal_${this.formProto}_${dev.ip}_${dev.port}_${dev.peerId}_${this.isLanDeviceSelected(dev) ? '1' : '0'}`)
                       }
                       .width('100%')
                     } else if (this.isLanScannedForProto(this.formProto) && this.lanScanLoadingScope !== this.formProto) {
@@ -3576,7 +3837,12 @@ struct Index {
                     text: this.formHost
                   })
                     .layoutWeight(1).height(42).fontSize(14).backgroundColor(AppColors.BG_INPUT).borderRadius(12)
-                    .onChange((v: string) => { this.formHost = v; })
+                    .onChange((v: string) => {
+                      if (v.trim() !== this.formHost.trim()) {
+                        this.formSource = '';
+                      }
+                      this.formHost = v;
+                    })
                   if (this.formProto !== 'rustdesk') {
                     TextInput({ placeholder: $r('app.string.device_port'), text: this.formPort })
                       .type(InputType.Number)

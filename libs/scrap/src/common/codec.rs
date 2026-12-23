@@ -27,7 +27,8 @@ use base::message_proto::{
     feature = "hwcodec",
     feature = "mediacodec",
     feature = "vram",
-    target_os = "windows"
+    target_os = "windows",
+    target_env = "ohos"
 ))]
 use hbb_common::config::option2bool;
 use hbb_common::{
@@ -531,15 +532,22 @@ impl Decoder {
         }
         #[cfg(target_env = "ohos")]
         {
-            // Probe the OH_VideoDecoder hardware capability once per process;
-            // creating a decoder for the probe is cheap and immediately
-            // dropped.
-            let (h264, h265) = ohcodec_support();
-            if h264 {
-                decoding.ability_h264 = 1;
-            }
-            if h265 {
-                decoding.ability_h265 = 1;
+            use base::config::keys::OPTION_ENABLE_HWCODEC;
+            let hw_enabled = option2bool(
+                OPTION_ENABLE_HWCODEC,
+                &Config::get_option(OPTION_ENABLE_HWCODEC),
+            );
+            if hw_enabled {
+                // Probe the OH_VideoDecoder hardware capability once per process;
+                // creating a decoder for the probe is cheap and immediately
+                // dropped.
+                let (h264, h265) = ohcodec_support();
+                if h264 {
+                    decoding.ability_h264 = 1;
+                }
+                if h265 {
+                    decoding.ability_h265 = 1;
+                }
             }
         }
         for unsupported in mark_unsupported {
@@ -880,6 +888,12 @@ impl Decoder {
         }
     }
 
+    #[cfg(target_env = "ohos")]
+    pub fn take_ohos_rendered_delta(&mut self) -> Option<u32> {
+        let dec = self.h264_ohcodec.as_mut().or(self.h265_ohcodec.as_mut())?;
+        dec.is_surface_mode().then(|| dec.take_rendered_delta())
+    }
+
     // rgb [in/out] fmt and stride must be set in ImageRgb
     #[cfg(target_env = "ohos")]
     fn handle_ohcodec_video_frame(
@@ -1108,6 +1122,25 @@ pub fn base_bitrate(width: u32, height: u32) -> u32 {
 
 pub fn codec_thread_num(limit: usize) -> usize {
     let max: usize = num_cpus::get();
+    #[cfg(target_env = "ohos")]
+    {
+        // HarmonyOS sandboxed processes frequently see misleading loadavg or 0
+        // available memory from sysinfo, which collapses libvpx decoding to 1
+        // thread. Size decoder threads directly from CPU core count instead.
+        let res = (max / 2).clamp(2, 8).min(max.max(1)).min(limit).max(1);
+        let should_log = THREAD_LOG_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(true, |instant| instant.elapsed().as_secs() > 1);
+        if should_log {
+            log::info!("ohos cpu num: {max}, codec thread: {res}");
+            *THREAD_LOG_TIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+        return res;
+    }
+    #[cfg(not(target_env = "ohos"))]
+    {
     let mut res;
     let info;
     let mut s = System::new();
@@ -1164,6 +1197,7 @@ pub fn codec_thread_num(limit: usize) -> usize {
         *THREAD_LOG_TIME.lock().unwrap() = Some(Instant::now());
     }
     res
+    }
 }
 
 fn disable_av1() -> bool {

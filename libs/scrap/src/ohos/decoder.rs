@@ -25,6 +25,8 @@ const AV_PIXEL_FORMAT_NV12: c_int = 2;
 const AV_PIXEL_FORMAT_NV21: c_int = 3;
 const BUFFER_WAIT: Duration = Duration::from_millis(100);
 const SURFACE_STALL: Duration = Duration::from_secs(3);
+const MAX_SURFACE_QUEUE: usize = 2;
+const MAX_CALLBACK_QUEUE: usize = 3;
 
 #[repr(C)]
 struct OH_AVCodecBufferAttr {
@@ -155,6 +157,7 @@ struct DecoderInner {
     input_ready: Condvar,
     output_ready: Condvar,
     rendered: AtomicU32,
+    progressed: AtomicU32,
 }
 
 unsafe impl Send for DecoderInner {}
@@ -218,8 +221,10 @@ pub struct OhCodecDecoder {
     mime: &'static str,
     cleanup: Cleanup,
     surface_generation: Option<u64>,
-    last_rendered: u32,
+    last_progressed: u32,
+    last_counted_rendered: u32,
     pending_since: Option<Instant>,
+    started_at: Instant,
     next_pts: i64,
 }
 
@@ -264,6 +269,7 @@ impl OhCodecDecoder {
             input_ready: Condvar::new(),
             output_ready: Condvar::new(),
             rendered: AtomicU32::new(0),
+            progressed: AtomicU32::new(0),
         });
         let mut cleanup = Cleanup {
             codec,
@@ -349,6 +355,25 @@ impl OhCodecDecoder {
         ensure_ok(unsafe { OH_VideoDecoder_Prepare(codec) }, "Prepare")?;
         ensure_ok(unsafe { OH_VideoDecoder_Start(codec) }, "Start")?;
         if surface.is_some() {
+            unsafe {
+                // Re-apply after Start() in case Prepare/Start resets surface tags
+                // back to OH_SURFACE_SOURCE_VIDEO (60Hz LTPO cap).
+                let src_rc = OH_NativeWindow_NativeWindowHandleOpt(
+                    cleanup.window,
+                    NATIVE_WINDOW_SET_SOURCE_TYPE,
+                    OH_SURFACE_SOURCE_GAME,
+                );
+                let swap_rc = OH_NativeWindow_NativeWindowHandleOpt(
+                    cleanup.window,
+                    NATIVE_WINDOW_SET_SWAP_INTERVAL,
+                    0 as c_int,
+                );
+                if src_rc != AV_ERR_OK || swap_rc != AV_ERR_OK {
+                    log::warn!(
+                        "ohcodec post-start surface opts returned src={src_rc} swap={swap_rc}"
+                    );
+                }
+            }
             let worker_inner = inner.clone();
             cleanup.worker = Some(
                 std::thread::Builder::new()
@@ -365,8 +390,10 @@ impl OhCodecDecoder {
             mime,
             cleanup,
             surface_generation: surface.map(|surface| surface.1),
-            last_rendered: 0,
+            last_progressed: 0,
+            last_counted_rendered: 0,
             pending_since: None,
+            started_at: Instant::now(),
             next_pts: 0,
         })
     }
@@ -428,10 +455,14 @@ impl OhCodecDecoder {
             unsafe { OH_VideoDecoder_PushInputBuffer(inner.codec, input.index) };
             bail!("ohcodec input packet does not fit its buffer");
         }
+        let pts = next_monotonic_pts(
+            self.started_at.elapsed().as_micros().min(i64::MAX as u128) as i64,
+            &mut self.next_pts,
+        );
         unsafe {
             ptr::copy_nonoverlapping(packet.as_ptr(), input.addr, packet.len());
             let attr = OH_AVCodecBufferAttr {
-                pts: self.next_pts,
+                pts,
                 size: i32::try_from(packet.len())?,
                 offset: 0,
                 flags: if key {
@@ -451,8 +482,12 @@ impl OhCodecDecoder {
                 "PushInputBuffer",
             )?;
         }
-        self.next_pts += 1;
         Ok(())
+    }
+
+    pub fn take_rendered_delta(&mut self) -> u32 {
+        let current = self.cleanup.inner.rendered.load(Ordering::Acquire);
+        rendered_delta(current, &mut self.last_counted_rendered)
     }
 
     fn take_rendered_frame(&mut self) -> ResultType<bool> {
@@ -461,9 +496,8 @@ impl OhCodecDecoder {
             let shared = inner.lock();
             check_shared(&shared)?;
         }
-        let rendered = inner.rendered.load(Ordering::Acquire);
-        if rendered != self.last_rendered {
-            self.last_rendered = self.last_rendered.wrapping_add(1);
+        let progressed = inner.progressed.load(Ordering::Acquire);
+        if advance_rendered_counter(progressed, &mut self.last_progressed) {
             self.pending_since = None;
             return Ok(true);
         }
@@ -542,21 +576,21 @@ fn render_worker(inner: Arc<DecoderInner>) {
         if !shared.running {
             break;
         }
-        let Some(newest) = shared.outputs.pop_back() else {
+        let stale = trim_surface_queue(&mut shared.outputs, MAX_SURFACE_QUEUE);
+        let Some(next) = shared.outputs.pop_front() else {
             continue;
         };
-        let stale: Vec<OutputBuffer> = shared.outputs.drain(..).collect();
         drop(shared);
-        let mut skipped = 0u32;
+        let skipped = stale.len() as u32;
         for old in stale {
             unsafe { OH_VideoDecoder_FreeOutputBuffer(inner.codec, old.index) };
-            skipped += 1;
         }
-        let rc = unsafe { OH_VideoDecoder_RenderOutputBuffer(inner.codec, newest.index) };
+        let rc = unsafe { OH_VideoDecoder_RenderOutputBuffer(inner.codec, next.index) };
         if rc == AV_ERR_OK {
-            inner.rendered.fetch_add(skipped + 1, Ordering::Release);
+            inner.rendered.fetch_add(1, Ordering::Release);
+            inner.progressed.fetch_add(skipped + 1, Ordering::Release);
         } else {
-            unsafe { OH_VideoDecoder_FreeOutputBuffer(inner.codec, newest.index) };
+            unsafe { OH_VideoDecoder_FreeOutputBuffer(inner.codec, next.index) };
             inner.fail(format!("OH_VideoDecoder_RenderOutputBuffer failed: {rc}"));
             break;
         }
@@ -643,24 +677,73 @@ unsafe extern "C" fn on_new_output_buffer(
     let Some(inner) = (user_data as *const DecoderInner).as_ref() else {
         return;
     };
-    let mut shared = inner.lock();
-    if shared.running && !buffer.is_null() {
-        let format = shared.format;
-        // In surface mode, keep a single-slot mailbox while render_worker is inside
-        // RenderOutputBuffer so ohcodec's small output buffer pool never exhausts and
-        // never stalls input queuing.
-        if inner.rendered.load(Ordering::Relaxed) > 0 && shared.outputs.len() >= 1 {
-            while let Some(stale) = shared.outputs.pop_front() {
-                OH_VideoDecoder_FreeOutputBuffer(inner.codec, stale.index);
-                inner.rendered.fetch_add(1, Ordering::Release);
+    let mut stale_indices: Vec<c_uint> = Vec::new();
+    let codec = {
+        let mut shared = inner.lock();
+        if shared.running && !buffer.is_null() {
+            let format = shared.format;
+            // In surface mode, allow up to MAX_CALLBACK_QUEUE queued output buffers so
+            // back-to-back packet bursts do not drop frames prematurely while bounding latency.
+            if inner.progressed.load(Ordering::Relaxed) > 0
+                && shared.outputs.len() >= MAX_CALLBACK_QUEUE
+            {
+                while shared.outputs.len() >= MAX_CALLBACK_QUEUE {
+                    let Some(stale) = shared.outputs.pop_front() else {
+                        break;
+                    };
+                    stale_indices.push(stale.index);
+                }
+            }
+            shared.outputs.push_back(OutputBuffer {
+                index,
+                buffer,
+                format,
+            });
+            inner.output_ready.notify_one();
+        }
+        inner.codec
+    };
+    if !stale_indices.is_empty() {
+        let mut freed = 0u32;
+        for stale_idx in &stale_indices {
+            if OH_VideoDecoder_FreeOutputBuffer(codec, *stale_idx) == AV_ERR_OK {
+                freed += 1;
             }
         }
-        shared.outputs.push_back(OutputBuffer {
-            index,
-            buffer,
-            format,
-        });
-        inner.output_ready.notify_one();
+        if freed > 0 {
+            inner.progressed.fetch_add(freed, Ordering::Release);
+        }
+    }
+}
+
+fn trim_surface_queue<T>(outputs: &mut VecDeque<T>, max_len: usize) -> Vec<T> {
+    let mut stale = Vec::new();
+    while outputs.len() > max_len {
+        if let Some(old) = outputs.pop_front() {
+            stale.push(old);
+        }
+    }
+    stale
+}
+
+fn rendered_delta(current: u32, last_counted: &mut u32) -> u32 {
+    let delta = current.wrapping_sub(*last_counted);
+    *last_counted = current;
+    delta
+}
+
+fn next_monotonic_pts(elapsed_us: i64, next_min_pts: &mut i64) -> i64 {
+    let pts = elapsed_us.max(*next_min_pts);
+    *next_min_pts = pts.saturating_add(1);
+    pts
+}
+
+fn advance_rendered_counter(rendered: u32, last_rendered: &mut u32) -> bool {
+    if rendered != *last_rendered {
+        *last_rendered = rendered;
+        true
+    } else {
+        false
     }
 }
 
@@ -906,5 +989,54 @@ mod tests {
         let mut dst = [0u8; 12];
         copy_plane(src, &mut dst, 4, 4, 3);
         assert_eq!(dst, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19]);
+    }
+
+    #[test]
+    fn pts_stays_strictly_monotonic() {
+        let mut next_min = 0;
+        let p1 = next_monotonic_pts(16_666, &mut next_min);
+        let p2 = next_monotonic_pts(16_666, &mut next_min);
+        let p3 = next_monotonic_pts(10_000, &mut next_min);
+        let p4 = next_monotonic_pts(33_333, &mut next_min);
+        assert_eq!(p1, 16_666);
+        assert_eq!(p2, 16_667);
+        assert_eq!(p3, 16_668);
+        assert_eq!(p4, 33_333);
+    }
+
+    #[test]
+    fn rendered_counter_syncs_after_skipped_frames() {
+        let mut last = 0u32;
+        assert!(!advance_rendered_counter(0, &mut last));
+        assert!(advance_rendered_counter(3, &mut last));
+        assert_eq!(last, 3);
+        assert!(!advance_rendered_counter(3, &mut last));
+        assert!(advance_rendered_counter(4, &mut last));
+        assert_eq!(last, 4);
+    }
+
+    #[test]
+    fn surface_queue_preserves_two_frame_bursts() {
+        let mut q1 = VecDeque::from([1]);
+        assert!(trim_surface_queue(&mut q1, MAX_SURFACE_QUEUE).is_empty());
+        assert_eq!(q1.pop_front(), Some(1));
+
+        let mut q2 = VecDeque::from([1, 2]);
+        assert!(trim_surface_queue(&mut q2, MAX_SURFACE_QUEUE).is_empty());
+        assert_eq!(q2.pop_front(), Some(1));
+        assert_eq!(q2.pop_front(), Some(2));
+
+        let mut q4 = VecDeque::from([1, 2, 3, 4]);
+        assert_eq!(trim_surface_queue(&mut q4, MAX_SURFACE_QUEUE), vec![1, 2]);
+        assert_eq!(q4.pop_front(), Some(3));
+        assert_eq!(q4.pop_front(), Some(4));
+    }
+
+    #[test]
+    fn rendered_delta_handles_wraparound() {
+        let mut last = u32::MAX - 1;
+        assert_eq!(rendered_delta(u32::MAX, &mut last), 1);
+        assert_eq!(rendered_delta(2, &mut last), 3);
+        assert_eq!(rendered_delta(2, &mut last), 0);
     }
 }

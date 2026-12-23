@@ -8,7 +8,7 @@ import { image } from '@kit.ImageKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { ffiSendMouse, ffiInputKey, ffiInputHidKey, ffiInputString, ffiInitVideo, ffiDeinitVideo,
-         ffiRefreshVideo,
+         ffiRefreshVideo, ffiProtoAction,
          ffiSwitchDisplay, ffiSessionLogin, ffiSessionSend2fa, ffiSessionReconnect,
          ffiSessionClose, ffiSendClipboard, ffiRecordScreen, ffiRequestVoiceCall,
          ffiCloseVoiceCall, ffiAnswerVoiceCall, ffiSessionGetOption, ffiSessionSetOption,
@@ -246,6 +246,85 @@ struct ToolbarItem {
   }
 }
 
+// Isolated 1x1 LTPO refresh-rate keepalive pulse so 60/90/120Hz displaySync
+// frames only invalidate this tiny leaf node instead of the full RemotePage.
+@Component
+struct LtpoKeepAlivePulse {
+  @Prop @Watch('syncDisplay') active: boolean = false;
+  @Prop @Watch('syncDisplay') targetFps: number = 60;
+  @StorageProp('app_foreground') @Watch('syncDisplay') appForeground: boolean = true;
+  @State private pulse: boolean = false;
+  private syncObj: displaySync.DisplaySync | undefined = undefined;
+  private running: boolean = false;
+
+  aboutToAppear(): void {
+    this.syncDisplay();
+  }
+
+  aboutToDisappear(): void {
+    this.teardown();
+  }
+
+  private syncDisplay(): void {
+    if (!this.active || !this.appForeground || this.targetFps <= 0) {
+      if (this.running && this.syncObj !== undefined) {
+        try {
+          this.syncObj.stop();
+        } catch (_e) {}
+        this.running = false;
+      }
+      return;
+    }
+    const clamped = this.targetFps >= 100 ? 120 : (this.targetFps >= 75 ? 90 : 60);
+    const range: ExpectedFrameRateRange = {
+      min: clamped,
+      max: clamped,
+      expected: clamped,
+    };
+    try {
+      if (this.syncObj === undefined) {
+        const ds = displaySync.create();
+        ds.setExpectedFrameRateRange(range);
+        ds.on('frame', () => {
+          this.pulse = !this.pulse;
+        });
+        this.syncObj = ds;
+      } else {
+        this.syncObj.setExpectedFrameRateRange(range);
+      }
+      if (!this.running) {
+        this.syncObj.start();
+        this.running = true;
+      }
+    } catch (e) {
+      hilog.warn(LOG_DOMAIN, TAG, 'displaySync %{public}dHz failed: %{public}s', clamped, `${e}`);
+    }
+  }
+
+  private teardown(): void {
+    if (this.syncObj !== undefined) {
+      try {
+        if (this.running) {
+          this.syncObj.stop();
+        }
+        this.syncObj.off('frame');
+      } catch (_e) {}
+      this.syncObj = undefined;
+      this.running = false;
+    }
+  }
+
+  build() {
+    Row()
+      .width(1)
+      .height(1)
+      .position({ x: 0, y: 0 })
+      .backgroundColor('#000000')
+      .opacity(this.pulse ? 0.01 : 0.02)
+      .hitTestBehavior(HitTestMode.None)
+  }
+}
+
 @Component
 struct StatCell {
   @Prop caption: ResourceStr = '';
@@ -270,7 +349,7 @@ struct StatCell {
 
 @Component
 struct KeyChip {
-  @Prop label: string = '';
+  @Prop label: ResourceStr = '';
   @Prop on: boolean = false;
   @State private pressed: boolean = false;
   onTap: () => void = (): void => {};
@@ -854,10 +933,14 @@ struct RemotePage {
   private xcController: XComponentController = new XComponentController();
   private videoRegistered: boolean = false;
   private eventHandler: ((ev: RdeskEvent) => void) | null = null;
-  private highFpsSync: displaySync.DisplaySync | undefined = undefined;
   @State highFpsActive: boolean = false;
-  @State vsyncKeepAlive: boolean = false;
+  @State highFpsTarget: number = 60;
   @State perfMode: string = 'balanced';
+  @State vncOsPreset: string = 'linux'; // 'linux' | 'win' | 'mac'
+  @State vncColorDepth: number = 32;
+  @State vncCompress: boolean = true;
+  @State vncMaxFps: number = 30;
+  private vncMidClickTimer: number = -1;
   private lastMoveMs: number = 0;
   private lastMoveX: number = -1;
   private lastMoveY: number = -1;
@@ -912,6 +995,9 @@ struct RemotePage {
     this.hudScale = s.hudScale;
     this.hudHidden = s.hudHidden;
     this.perfMode = s.perfMode;
+    this.vncColorDepth = s.vncColorDepth;
+    this.vncCompress = s.vncCompress;
+    this.vncMaxFps = s.vncMaxFps;
     if (applyPreset) {
       this.applyOperationPreset(s.defaultPreset);
     }
@@ -994,6 +1080,10 @@ struct RemotePage {
     this.clearKbLiftTimer();
     this.clearVmLeftHoldTimer();
     this.cancelPendingKeyboardPopup();
+    if (this.vncMidClickTimer >= 0) {
+      clearTimeout(this.vncMidClickTimer);
+      this.vncMidClickTimer = -1;
+    }
     if (this.vptrDragLock || this.vptrDragging) {
       this.vptrMouse((MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_UP);
       this.vptrDragLock = false;
@@ -1096,6 +1186,15 @@ struct RemotePage {
       case 'connection_ready': {
         this.connState = 'ready';
         if (this.protocolName === 'RustDesk') {
+          const savedQ = ffiSessionGetOption(this.uuid, 'image_quality');
+          if (savedQ.length > 0) {
+            this.imageQuality = savedQ;
+          }
+          const savedCq = Number(ffiSessionGetOption(this.uuid, 'custom_image_quality'));
+          if (savedCq >= MIN_QUALITY && savedCq <= MAX_MORE_QUALITY) {
+            this.customQuality = savedCq;
+            this.moreQuality = savedCq > MAX_QUALITY;
+          }
           const savedFps = Number(ffiSessionGetOption(this.uuid, 'custom-fps'));
           if (savedFps >= MIN_FPS && savedFps <= MAX_FPS) {
             this.customFps = savedFps;
@@ -1289,6 +1388,16 @@ struct RemotePage {
     this.platform = ev.get('platform');
     if (this.peerName.length > 0) {
       this.peerName = `${this.peerName}@${ev.get('hostname')}`;
+    }
+    if (this.protocolName === 'VNC') {
+      const n = `${this.peerName} ${this.peerId}`.toLowerCase();
+      if (n.includes('mac') || n.includes('imac') || n.includes('macbook') || n.includes('darwin')) {
+        this.vncOsPreset = 'mac';
+      } else if (n.includes('win') || n.includes('windows')) {
+        this.vncOsPreset = 'win';
+      } else {
+        this.vncOsPreset = 'linux';
+      }
     }
     this.onDisplaysJson(ev.get('displays'), ev.num('current_display'));
   }
@@ -1984,10 +2093,82 @@ struct RemotePage {
       return true;
     }
     if (this.protocolName === 'VNC') {
-      const n = `${this.peerName} ${this.peerId}`.toLowerCase();
-      return n.includes('mac') || n.includes('imac') || n.includes('macbook');
+      return this.vncOsPreset === 'mac';
     }
     return false;
+  }
+
+  private isVncLinux(): boolean {
+    return this.protocolName === 'VNC' && this.vncOsPreset === 'linux';
+  }
+
+  private setVncOsPreset(preset: string): void {
+    this.vncOsPreset = preset;
+  }
+
+  private sendVncMiddleClick(): void {
+    if (this.viewOnly) {
+      return;
+    }
+    const maxW = Math.max(0, this.remoteW - 1);
+    const maxH = Math.max(0, this.remoteH - 1);
+    const rawX = this.pointerMode ? this.lastPtrX : this.lastTouchRx;
+    const rawY = this.pointerMode ? this.lastPtrY : this.lastTouchRy;
+    const rx = Math.max(0, Math.min(maxW, Math.round(rawX)));
+    const ry = Math.max(0, Math.min(maxH, Math.round(rawY)));
+    this.mouse((MOUSE_BUTTON_WHEEL << 3) | MOUSE_TYPE_DOWN, rx, ry);
+    if (this.vncMidClickTimer >= 0) {
+      clearTimeout(this.vncMidClickTimer);
+    }
+    this.vncMidClickTimer = setTimeout((): void => {
+      this.vncMidClickTimer = -1;
+      this.mouse((MOUSE_BUTTON_WHEEL << 3) | MOUSE_TYPE_UP, rx, ry);
+    }, 30) as number;
+  }
+
+  private applyVncOptions(colorDepth: number, compress: boolean, maxFps: number): void {
+    this.vncColorDepth = colorDepth;
+    this.vncCompress = compress;
+    this.vncMaxFps = maxFps;
+    const s = appPrefs.current();
+    s.vncColorDepth = colorDepth;
+    s.vncCompress = compress;
+    s.vncMaxFps = maxFps;
+    appPrefs.save(getContext(this), s);
+    if (this.protocolName === 'VNC' && this.uuid.length > 0) {
+      ffiProtoAction(this.uuid, JSON.stringify({
+        type: 'vnc_set_options',
+        color_depth: colorDepth,
+        compress: compress,
+        max_fps: maxFps,
+        view_only: this.viewOnly,
+      }));
+    }
+  }
+
+  private vncPresetKey(): string {
+    if (!this.vncCompress && this.vncColorDepth === 32) {
+      return 'raw';
+    }
+    if (this.vncColorDepth <= 8) {
+      return 'fast';
+    }
+    if (this.vncColorDepth <= 16) {
+      return 'balanced';
+    }
+    return 'hd';
+  }
+
+  private applyVncPreset(preset: string): void {
+    if (preset === 'fast') {
+      this.applyVncOptions(8, true, this.vncMaxFps);
+    } else if (preset === 'balanced') {
+      this.applyVncOptions(16, true, this.vncMaxFps);
+    } else if (preset === 'raw') {
+      this.applyVncOptions(32, false, this.vncMaxFps);
+    } else {
+      this.applyVncOptions(32, true, this.vncMaxFps);
+    }
   }
 
   // Point the overlay at a cached shape; keeps the last one when unknown (the
@@ -5088,58 +5269,26 @@ struct RemotePage {
 
   private syncHighRefreshRate(): void {
     if (this.perfMode === 'power') {
-      if (this.highFpsActive && this.highFpsSync !== undefined) {
-        try {
-          this.highFpsSync.stop();
-        } catch (_e) {}
-        this.highFpsActive = false;
-      }
+      this.highFpsActive = false;
       return;
     }
     const isStreamProto = this.protocolName === 'RustDesk' || this.protocolName === 'Moonlight';
-    const want120 = (this.protocolName === 'RustDesk' && Math.round(this.customFps) > 60)
+    const want120 = (this.protocolName === 'RustDesk' && Math.round(this.customFps) > 90)
       || this.protocolName === 'Moonlight'
       || (this.perfMode === 'ultra' && isStreamProto);
-    const want90 = !want120 && this.perfMode === 'ultra';
-    if (want120 || want90) {
-      const target = want120 ? 120 : 90;
-      try {
-        if (this.highFpsSync === undefined) {
-          const ds = displaySync.create();
-          ds.setExpectedFrameRateRange({ min: 60, max: target, expected: target });
-          ds.on('frame', () => {
-            this.vsyncKeepAlive = !this.vsyncKeepAlive;
-          });
-          this.highFpsSync = ds;
-        } else {
-          this.highFpsSync.setExpectedFrameRateRange({ min: 60, max: target, expected: target });
-        }
-        if (!this.highFpsActive) {
-          this.highFpsSync.start();
-          this.highFpsActive = true;
-        }
-      } catch (e) {
-        hilog.warn(LOG_DOMAIN, TAG, 'displaySync %{public}dHz failed: %{public}s', target, `${e}`);
-      }
-    } else if (this.highFpsActive && this.highFpsSync !== undefined) {
-      try {
-        this.highFpsSync.stop();
-      } catch (_e) {}
+    const want90 = !want120 && ((this.protocolName === 'RustDesk' && Math.round(this.customFps) > 60)
+      || this.perfMode === 'ultra');
+    const want60 = !want120 && !want90 && this.protocolName === 'RustDesk' && Math.round(this.customFps) >= 45;
+    if (want120 || want90 || want60) {
+      this.highFpsTarget = want120 ? 120 : (want90 ? 90 : 60);
+      this.highFpsActive = true;
+    } else {
       this.highFpsActive = false;
     }
   }
 
   private stopHighRefreshRate(): void {
-    if (this.highFpsSync !== undefined) {
-      try {
-        if (this.highFpsActive) {
-          this.highFpsSync.stop();
-        }
-        this.highFpsSync.off('frame');
-      } catch (_e) {}
-      this.highFpsSync = undefined;
-      this.highFpsActive = false;
-    }
+    this.highFpsActive = false;
   }
 
   private applyCustomFps(fps: number): void {
@@ -5187,6 +5336,11 @@ struct RemotePage {
       if (rustOn !== on) {
         ffiToggleOption(this.uuid, 'view-only');
       }
+    } else if (this.protocolName === 'VNC' && this.uuid.length > 0) {
+      ffiProtoAction(this.uuid, JSON.stringify({
+        type: 'vnc_set_options',
+        view_only: on,
+      }));
     }
   }
 
@@ -5316,6 +5470,33 @@ struct RemotePage {
       a.onTap = onTap;
       list.push(a);
     };
+    if (this.isVncLinux()) {
+      add($r('app.string.qa_linux_terminal'), (): void => {
+        this.ffiInputKey('t', false, true, true, true, false, false);
+      });
+      add($r('app.string.qa_linux_app_menu'), (): void => {
+        this.ffiInputKey('Meta', false, true, false, false, false, false);
+      });
+      add($r('app.string.qa_linux_desktop'), (): void => {
+        this.ffiInputKey('d', false, true, true, true, false, false);
+      });
+      add($r('app.string.qa_linux_lock'), (): void => {
+        this.ffiInputKey('l', false, true, true, true, false, false);
+      });
+      add($r('app.string.qa_alt_tab'), (): void => {
+        this.ffiInputKey('VK_TAB', false, true, true, false, false, false);
+      });
+      add($r('app.string.qa_alt_f4'), (): void => {
+        this.ffiInputKey('VK_F4', false, true, true, false, false, false);
+      });
+      add($r('app.string.vnc_force_refresh'), (): void => {
+        ffiRefreshVideo(this.uuid);
+      });
+      add($r('app.string.qa_ctrl_alt_del'), (): void => {
+        this.ffiInputKey('CTRL_ALT_DEL', false, true, false, false, false, false);
+      });
+      return list;
+    }
     if (this.isRemoteMac()) {
       add($r('app.string.qa_mac_spotlight'), (): void => {
         this.ffiInputKey(' ', false, true, false, false, false, true);
@@ -5467,16 +5648,11 @@ struct RemotePage {
                 }
               })
             // 1x1 LTPO keepalive pulse isolated from XComponent so the video
-            // surface stays opaque (1.0) for Hardware Composer direct scanout.
-            if (this.highFpsActive && this.perfMode !== 'power') {
-              Row()
-                .width(1)
-                .height(1)
-                .position({ x: 0, y: 0 })
-                .backgroundColor('#000000')
-                .opacity(this.vsyncKeepAlive ? 0.01 : 0.02)
-                .hitTestBehavior(HitTestMode.None)
-            }
+            // surface stays opaque (1.0) and parent RemotePage never re-renders at 120Hz.
+            LtpoKeepAlivePulse({
+              active: this.highFpsActive && this.perfMode !== 'power',
+              targetFps: this.highFpsTarget
+            })
             // Remote cursor: drawn in video-local vp (remote px * fit scale);
             // the wrapper's zoom transform scales it with the video.
             if (this.remoteCursorDrawn() && this.rcurPm !== undefined) {
@@ -6195,6 +6371,21 @@ struct RemotePage {
                 this.OverlayKeyBtn('Return', () => { this.pressKeyWithoutModifiers('VK_RETURN'); })
               }
               .width('100%')
+            } else if (this.isVncLinux()) {
+              Row({ space: 6 }) {
+                this.OverlayKeyBtn('Esc', () => { this.pressKeyWithoutModifiers('VK_ESCAPE'); })
+                this.OverlayKeyBtn('Ctrl+Alt+T', () => { this.sendShortcut('t', true, true, false, false); })
+                this.OverlayKeyBtn('Super', () => { this.pressKeyWithoutModifiers('Meta'); })
+                this.OverlayKeyBtn($r('app.string.vnc_middle_click'), () => { this.sendVncMiddleClick(); })
+              }
+              .width('100%')
+              Row({ space: 6 }) {
+                this.OverlayKeyBtn('Alt+Tab', () => { this.sendShortcut('VK_TAB', true, false, false, false); })
+                this.OverlayKeyBtn('⌃⇧C', () => { this.sendShortcut('c', false, true, true, false); })
+                this.OverlayKeyBtn('⌃⇧V', () => { this.sendShortcut('v', false, true, true, false); })
+                this.OverlayKeyBtn('Ctrl+Alt+D', () => { this.sendShortcut('d', true, true, false, false); })
+              }
+              .width('100%')
             } else {
               Row({ space: 6 }) {
                 this.OverlayKeyBtn('Esc', () => { this.pressKeyWithoutModifiers('VK_ESCAPE'); })
@@ -6743,6 +6934,11 @@ struct RemotePage {
                     KeyChip({ label: 'PgUp', onTap: (): void => { this.pressKey('VK_PRIOR'); } })
                     KeyChip({ label: 'PgDn', onTap: (): void => { this.pressKey('VK_NEXT'); } })
                   } else if (this.kbTab === 'combo') {
+                    if (this.protocolName === 'VNC') {
+                      KeyChip({ label: 'Linux', on: this.vncOsPreset === 'linux', onTap: (): void => { this.setVncOsPreset('linux'); } })
+                      KeyChip({ label: 'Win', on: this.vncOsPreset === 'win', onTap: (): void => { this.setVncOsPreset('win'); } })
+                      KeyChip({ label: 'macOS', on: this.vncOsPreset === 'mac', onTap: (): void => { this.setVncOsPreset('mac'); } })
+                    }
                     if (this.isRemoteMac()) {
                       KeyChip({ label: '⌘C', onTap: (): void => { this.sendShortcut('c', false, false, false, true); } })
                       KeyChip({ label: '⌘V', onTap: (): void => { this.sendShortcut('v', false, false, false, true); } })
@@ -6754,6 +6950,26 @@ struct RemotePage {
                       KeyChip({ label: '⌘Tab', onTap: (): void => { this.sendShortcut('VK_TAB', false, false, false, true); } })
                       KeyChip({ label: '⌘Space', onTap: (): void => { this.sendShortcut('VK_SPACE', false, false, false, true); } })
                       KeyChip({ label: '⌘Q', onTap: (): void => { this.sendShortcut('q', false, false, false, true); } })
+                      if (this.protocolName === 'VNC') {
+                        KeyChip({ label: '⌥⌘Esc', onTap: (): void => { this.sendShortcut('VK_ESCAPE', true, false, false, true); } })
+                        KeyChip({ label: '⌃⌘Q', onTap: (): void => { this.sendShortcut('q', false, true, false, true); } })
+                      }
+                    } else if (this.isVncLinux()) {
+                      KeyChip({ label: 'Ctrl+Alt+T', onTap: (): void => { this.sendShortcut('t', true, true, false, false); } })
+                      KeyChip({ label: 'Super', onTap: (): void => { this.pressKeyWithoutModifiers('Meta'); } })
+                      KeyChip({ label: 'Ctrl+Alt+D', onTap: (): void => { this.sendShortcut('d', true, true, false, false); } })
+                      KeyChip({ label: 'Alt+Tab', onTap: (): void => { this.sendShortcut('VK_TAB', true, false, false, false); } })
+                      KeyChip({ label: 'Alt+F4', onTap: (): void => { this.sendShortcut('VK_F4', true, false, false, false); } })
+                      KeyChip({ label: 'Alt+F2', onTap: (): void => { this.sendShortcut('VK_F2', true, false, false, false); } })
+                      KeyChip({ label: 'Ctrl+C', onTap: (): void => { this.sendShortcut('c', false, true, false, false); } })
+                      KeyChip({ label: 'Ctrl+V', onTap: (): void => { this.sendShortcut('v', false, true, false, false); } })
+                      KeyChip({ label: 'Ctrl+Shift+C', onTap: (): void => { this.sendShortcut('c', false, true, true, false); } })
+                      KeyChip({ label: 'Ctrl+Shift+V', onTap: (): void => { this.sendShortcut('v', false, true, true, false); } })
+                      KeyChip({ label: 'Ctrl+Z', onTap: (): void => { this.sendShortcut('z', false, true, false, false); } })
+                      KeyChip({ label: 'Ctrl+S', onTap: (): void => { this.sendShortcut('s', false, true, false, false); } })
+                      KeyChip({ label: 'Ctrl+Alt+L', onTap: (): void => { this.sendShortcut('l', true, true, false, false); } })
+                      KeyChip({ label: 'Ctrl+Alt+Del', onTap: (): void => { this.ffiInputKey('CTRL_ALT_DEL', false, true, false, false, false, false); } })
+                      KeyChip({ label: $r('app.string.vnc_middle_click'), onTap: (): void => { this.sendVncMiddleClick(); } })
                     } else {
                       KeyChip({ label: 'Ctrl+C', onTap: (): void => { this.sendShortcut('c', false, true, false, false); } })
                       KeyChip({ label: 'Ctrl+V', onTap: (): void => { this.sendShortcut('v', false, true, false, false); } })
@@ -6763,6 +6979,10 @@ struct RemotePage {
                       KeyChip({ label: 'Ctrl+S', onTap: (): void => { this.sendShortcut('s', false, true, false, false); } })
                       KeyChip({ label: 'Alt+Tab', onTap: (): void => { this.sendShortcut('VK_TAB', true, false, false, false); } })
                       KeyChip({ label: 'Win+D', onTap: (): void => { this.sendShortcut('d', false, false, false, true); } })
+                      if (this.protocolName === 'VNC') {
+                        KeyChip({ label: 'Win+R', onTap: (): void => { this.sendShortcut('r', false, false, false, true); } })
+                        KeyChip({ label: 'Ctrl+Alt+Del', onTap: (): void => { this.ffiInputKey('CTRL_ALT_DEL', false, true, false, false, false, false); } })
+                      }
                     }
                   } else {
                     ForEach(['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12'], (fk: string) => {
@@ -6779,6 +6999,11 @@ struct RemotePage {
             if (this.pcComboBar) {
               Scroll() {
                 Row({ space: 5 }) {
+                  if (this.protocolName === 'VNC') {
+                    KeyChip({ label: 'Linux', on: this.vncOsPreset === 'linux', onTap: (): void => { this.setVncOsPreset('linux'); } })
+                    KeyChip({ label: 'Win', on: this.vncOsPreset === 'win', onTap: (): void => { this.setVncOsPreset('win'); } })
+                    KeyChip({ label: 'macOS', on: this.vncOsPreset === 'mac', onTap: (): void => { this.setVncOsPreset('mac'); } })
+                  }
                   if (this.isRemoteMac()) {
                     KeyChip({ label: '⌘C', onTap: (): void => { this.sendShortcut('c', false, false, false, true); } })
                     KeyChip({ label: '⌘V', onTap: (): void => { this.sendShortcut('v', false, false, false, true); } })
@@ -6790,6 +7015,18 @@ struct RemotePage {
                     KeyChip({ label: '⌘Tab', onTap: (): void => { this.sendShortcut('VK_TAB', false, false, false, true); } })
                     KeyChip({ label: '⌘Space', onTap: (): void => { this.sendShortcut('VK_SPACE', false, false, false, true); } })
                     KeyChip({ label: '⌘Q', onTap: (): void => { this.sendShortcut('q', false, false, false, true); } })
+                  } else if (this.isVncLinux()) {
+                    KeyChip({ label: 'Ctrl+Alt+T', onTap: (): void => { this.sendShortcut('t', true, true, false, false); } })
+                    KeyChip({ label: 'Super', onTap: (): void => { this.pressKeyWithoutModifiers('Meta'); } })
+                    KeyChip({ label: 'Ctrl+Alt+D', onTap: (): void => { this.sendShortcut('d', true, true, false, false); } })
+                    KeyChip({ label: 'Alt+Tab', onTap: (): void => { this.sendShortcut('VK_TAB', true, false, false, false); } })
+                    KeyChip({ label: 'Alt+F4', onTap: (): void => { this.sendShortcut('VK_F4', true, false, false, false); } })
+                    KeyChip({ label: 'Alt+F2', onTap: (): void => { this.sendShortcut('VK_F2', true, false, false, false); } })
+                    KeyChip({ label: 'Ctrl+Shift+C', onTap: (): void => { this.sendShortcut('c', false, true, true, false); } })
+                    KeyChip({ label: 'Ctrl+Shift+V', onTap: (): void => { this.sendShortcut('v', false, true, true, false); } })
+                    KeyChip({ label: 'Ctrl+Alt+L', onTap: (): void => { this.sendShortcut('l', true, true, false, false); } })
+                    KeyChip({ label: 'Ctrl+Alt+Del', onTap: (): void => { this.ffiInputKey('CTRL_ALT_DEL', false, true, false, false, false, false); } })
+                    KeyChip({ label: $r('app.string.vnc_middle_click'), onTap: (): void => { this.sendVncMiddleClick(); } })
                   } else {
                     KeyChip({ label: 'Ctrl+C', onTap: (): void => { this.sendShortcut('c', false, true, false, false); } })
                     KeyChip({ label: 'Ctrl+V', onTap: (): void => { this.sendShortcut('v', false, true, false, false); } })
@@ -7876,27 +8113,25 @@ struct RemotePage {
                 Row() {
                   StatCell({
                     caption: $r('app.string.fps'),
-                    value: this.fps,
+                    value: this.protocolName === 'RustDesk'
+                      ? `${this.fps.length > 0 ? this.fps : '-'} / ${Math.round(this.customFps)}`
+                      : this.fps,
                     good: true
                   })
                   StatCell({
-                    caption: $r('app.string.live_bitrate'),
-                    value: this.liveBitrate.length > 0 ? this.liveBitrate : this.speed,
+                    caption: this.protocolName === 'RustDesk'
+                      ? $r('app.string.live_vs_target_bitrate')
+                      : $r('app.string.live_bitrate'),
+                    value: this.protocolName === 'RustDesk'
+                      ? `${this.liveBitrate.length > 0 ? this.liveBitrate : (this.speed.length > 0 ? this.speed : '-')} / ${this.targetBitrate.length > 0 ? this.targetBitrate : '-'}`
+                      : (this.liveBitrate.length > 0 ? this.liveBitrate : this.speed),
                     good: true
                   })
-                  if (this.protocolName === 'RustDesk') {
-                    StatCell({
-                      caption: $r('app.string.target_bitrate'),
-                      value: this.targetBitrate,
-                      good: true
-                    })
-                  } else {
-                    StatCell({
-                      caption: $r('app.string.delay'),
-                      value: this.delay,
-                      good: this.delayGood()
-                    })
-                  }
+                  StatCell({
+                    caption: $r('app.string.delay'),
+                    value: this.delay,
+                    good: this.delayGood()
+                  })
                 }
                 .width('100%')
                 .padding({ left: 8, right: 8, top: 8, bottom: 8 })
@@ -8062,6 +8297,124 @@ struct RemotePage {
                     }, (c: RadioItem) => `codec_${c.value}_${this.codecPreference === c.value ? '1' : '0'}`)
                   }
                   .width('100%')
+                } else if (this.protocolName === 'VNC') {
+                  Column({ space: 10 }) {
+                    Column({ space: 8 }) {
+                      Row() {
+                        Text('VNC')
+                          .fontSize(12).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
+                          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                          .borderRadius(8).backgroundColor(this.protoBadgeColor())
+                        if (this.effectiveCodec.length > 0) {
+                          Text(this.effectiveCodec)
+                            .fontSize(11).fontColor(AppColors.DARK_SUBTEXT)
+                            .margin({ left: 8 })
+                        }
+                        Blank()
+                        Text(this.remoteW > 0 ? `${this.remoteW} × ${this.remoteH}` : '-')
+                          .fontSize(13).fontWeight(FontWeight.Medium).fontColor(AppColors.DARK_TEXT)
+                      }
+                      .width('100%')
+
+                      Text($r('app.string.vnc_quality_preset'))
+                        .fontSize(12).fontColor(AppColors.DARK_SUBTEXT).width('100%')
+                      Row({ space: 6 }) {
+                        PresetChipBtn({
+                          label: $r('app.string.vnc_preset_fast'),
+                          active: this.vncPresetKey() === 'fast',
+                          onTap: (): void => { this.applyVncPreset('fast'); }
+                        })
+                        PresetChipBtn({
+                          label: $r('app.string.vnc_preset_balanced'),
+                          active: this.vncPresetKey() === 'balanced',
+                          onTap: (): void => { this.applyVncPreset('balanced'); }
+                        })
+                        PresetChipBtn({
+                          label: $r('app.string.vnc_preset_hd'),
+                          active: this.vncPresetKey() === 'hd',
+                          onTap: (): void => { this.applyVncPreset('hd'); }
+                        })
+                        PresetChipBtn({
+                          label: $r('app.string.vnc_preset_raw'),
+                          active: this.vncPresetKey() === 'raw',
+                          onTap: (): void => { this.applyVncPreset('raw'); }
+                        })
+                      }
+                      .width('100%')
+
+                      Text($r('app.string.vnc_fps_cap'))
+                        .fontSize(12).fontColor(AppColors.DARK_SUBTEXT).width('100%')
+                        .margin({ top: 2 })
+                      Row({ space: 6 }) {
+                        PresetChipBtn({
+                          label: '15 FPS',
+                          active: this.vncMaxFps === 15,
+                          onTap: (): void => { this.applyVncOptions(this.vncColorDepth, this.vncCompress, 15); }
+                        })
+                        PresetChipBtn({
+                          label: '30 FPS',
+                          active: this.vncMaxFps === 30,
+                          onTap: (): void => { this.applyVncOptions(this.vncColorDepth, this.vncCompress, 30); }
+                        })
+                        PresetChipBtn({
+                          label: '60 FPS',
+                          active: this.vncMaxFps === 60,
+                          onTap: (): void => { this.applyVncOptions(this.vncColorDepth, this.vncCompress, 60); }
+                        })
+                        PresetChipBtn({
+                          label: $r('app.string.vnc_fps_unlimited'),
+                          active: this.vncMaxFps === 0,
+                          onTap: (): void => { this.applyVncOptions(this.vncColorDepth, this.vncCompress, 0); }
+                        })
+                      }
+                      .width('100%')
+
+                      Text($r('app.string.vnc_os_preset'))
+                        .fontSize(12).fontColor(AppColors.DARK_SUBTEXT).width('100%')
+                        .margin({ top: 2 })
+                      Row({ space: 6 }) {
+                        PresetChipBtn({
+                          label: 'Linux (X11)',
+                          active: this.vncOsPreset === 'linux',
+                          onTap: (): void => { this.setVncOsPreset('linux'); }
+                        })
+                        PresetChipBtn({
+                          label: 'Windows',
+                          active: this.vncOsPreset === 'win',
+                          onTap: (): void => { this.setVncOsPreset('win'); }
+                        })
+                        PresetChipBtn({
+                          label: 'macOS',
+                          active: this.vncOsPreset === 'mac',
+                          onTap: (): void => { this.setVncOsPreset('mac'); }
+                        })
+                      }
+                      .width('100%')
+                    }
+                    .width('100%')
+                    .padding(12)
+                    .borderRadius(14)
+                    .backgroundColor(AppColors.DARK_CARD)
+
+                    Row({ space: 8 }) {
+                      Button($r('app.string.vnc_force_refresh'))
+                        .layoutWeight(1).height(36).borderRadius(11)
+                        .fontSize(12).fontColor(AppColors.DARK_TEXT).backgroundColor(AppColors.DARK_CARD)
+                        .onClick(() => {
+                          ffiRefreshVideo(this.uuid);
+                          promptAction.showToast({ message: $r('app.string.vnc_refreshed_toast'), duration: 1500 });
+                        })
+                      Button($r('app.string.vnc_sync_clipboard'))
+                        .layoutWeight(1).height(36).borderRadius(11)
+                        .fontSize(12).fontColor(AppColors.DARK_TEXT).backgroundColor(AppColors.DARK_CARD)
+                        .onClick(() => {
+                          this.showDisplaySettings = false;
+                          this.syncClipboard();
+                        })
+                    }
+                    .width('100%')
+                  }
+                  .width('100%')
                 } else {
                   // RDP / VNC / Moonlight contextual display info (no invalid RustDesk codec toggles)
                   Column({ space: 6 }) {
@@ -8123,7 +8476,7 @@ struct RemotePage {
             .layoutWeight(1)
           }
           .width('100%')
-          .height(this.rootH > 260 ? Math.min(this.rootH - 140, this.protocolName === 'RustDesk' ? 500 : 320) : 340)
+          .height(this.rootH > 260 ? Math.min(this.rootH - 140, this.protocolName === 'RustDesk' ? 500 : (this.protocolName === 'VNC' ? 490 : 320)) : 340)
           .borderRadius({ topLeft: 24, topRight: 24 })
           .backgroundColor(AppColors.DARK_SHEET)
           .border({ width: { top: 0.5 }, color: AppColors.DARK_BORDER })
@@ -8165,7 +8518,7 @@ struct RemotePage {
   }
 
   @Builder
-  OverlayKeyBtn(label: string, onTap: () => void) {
+  OverlayKeyBtn(label: ResourceStr, onTap: () => void) {
     Text(label)
       .fontSize(12)
       .fontWeight(FontWeight.Medium)
