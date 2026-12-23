@@ -169,59 +169,18 @@ pub async fn run_session(
 
     // 5. Request pixel format matching user's bandwidth/color depth setting:
     // 32bpp RGBA8888 (true color), 16bpp RGB565 (half bandwidth), or 8bpp RGB332 (low bandwidth).
-    let bpp_mode: u8 = match cfg.vnc_color_depth {
-        8 => 8,
-        16 => 16,
-        _ => 32,
-    };
-    let bytes_per_pixel: usize = (bpp_mode / 8) as usize;
-    let set_pf: [u8; 20] = match bpp_mode {
-        8 => [
-            0, 0, 0, 0,
-            8, 8, 0, 1,
-            0, 7,   // red-max = 7 (3 bits)
-            0, 7,   // green-max = 7 (3 bits)
-            0, 3,   // blue-max = 3 (2 bits)
-            5, 2, 0,
-            0, 0, 0,
-        ],
-        16 => [
-            0, 0, 0, 0,
-            16, 16, 0, 1,
-            0, 31,  // red-max = 31 (5 bits)
-            0, 63,  // green-max = 63 (6 bits)
-            0, 31,  // blue-max = 31 (5 bits)
-            11, 5, 0,
-            0, 0, 0,
-        ],
-        _ => [
-            0, 0, 0, 0,
-            32, 24, 0, 1,
-            0, 255,
-            0, 255,
-            0, 255,
-            0, 8, 16,
-            0, 0, 0,
-        ],
-    };
+    let mut bpp_mode: u8 = normalize_bpp(cfg.vnc_color_depth);
+    let mut bytes_per_pixel: usize = (bpp_mode / 8) as usize;
+    let set_pf = build_pixel_format(bpp_mode);
     stream
         .write_all(&set_pf)
         .await
         .map_err(|e| format!("VNC SetPixelFormat failed: {e}"))?;
 
     // 6. SetEncodings: prefer Zlib when compression is enabled, else Raw for LAN
-    let encs: Vec<i32> = if cfg.vnc_compress {
-        vec![ENC_COPYRECT, ENC_ZLIB, ENC_RAW, ENC_DESKTOP_SIZE]
-    } else {
-        vec![ENC_COPYRECT, ENC_RAW, ENC_DESKTOP_SIZE]
-    };
-    let mut enc_msg = Vec::with_capacity(4 + encs.len() * 4);
-    enc_msg.push(2);
-    enc_msg.push(0);
-    enc_msg.extend_from_slice(&(encs.len() as u16).to_be_bytes());
-    for enc in encs {
-        enc_msg.extend_from_slice(&enc.to_be_bytes());
-    }
+    let mut vnc_compress = cfg.vnc_compress;
+    let mut vnc_view_only = cfg.vnc_view_only;
+    let enc_msg = build_encodings_msg(vnc_compress);
     stream
         .write_all(&enc_msg)
         .await
@@ -242,6 +201,9 @@ pub async fn run_session(
 
     // Initial full framebuffer request
     send_fb_update_req(&mut writer, false, fb_w as u16, fb_h as u16).await?;
+    let mut fbu_in_flight = true;
+    let mut pending_bpp: Option<u8> = None;
+    let mut pending_full_refresh = false;
 
     let mut fb = vec![0u8; fb_w * fb_h * 4];
     let mut scratch_raw: Vec<u8> = Vec::new();
@@ -254,7 +216,7 @@ pub async fn run_session(
     let mut bytes_in_sec: usize = 0;
     let mut last_stat = Instant::now();
     let mut last_frame_time = Instant::now();
-    let min_frame_interval = if cfg.vnc_max_fps == 0 {
+    let mut min_frame_interval = if cfg.vnc_max_fps == 0 {
         Duration::ZERO
     } else {
         Duration::from_millis((1000 / cfg.vnc_max_fps.clamp(5, 60)) as u64)
@@ -263,7 +225,7 @@ pub async fn run_session(
     let mut fbu_incremental = true;
     let fbu_sleep = tokio::time::sleep(Duration::from_secs(3600));
     tokio::pin!(fbu_sleep);
-    let enc_label = if cfg.vnc_compress { "Zlib" } else { "Raw" };
+    let mut enc_label = if vnc_compress { "Zlib" } else { "Raw" };
     let mut msg_type = [0u8; 1];
 
     loop {
@@ -275,13 +237,92 @@ pub async fn run_session(
                     ProtoCmd::Close => break,
                     ProtoCmd::Refresh => {
                         fbu_pending = false;
-                        let _ = send_fb_update_req(&mut writer, false, fb_w as u16, fb_h as u16).await;
+                        if !fbu_in_flight {
+                            send_fb_update_req(&mut writer, false, fb_w as u16, fb_h as u16).await?;
+                            fbu_in_flight = true;
+                        } else {
+                            pending_full_refresh = true;
+                        }
+                    }
+                    ProtoCmd::VncSetOptions {
+                        color_depth,
+                        compress,
+                        max_fps,
+                        view_only,
+                    } => {
+                        let mut opt_applied = false;
+                        if let Some(depth) = color_depth {
+                            let next_bpp = normalize_bpp(depth);
+                            if next_bpp != bpp_mode {
+                                pending_bpp = Some(next_bpp);
+                            } else {
+                                pending_bpp = None;
+                            }
+                        }
+                        if let Some(c) = compress {
+                            if c != vnc_compress {
+                                vnc_compress = c;
+                                enc_label = if vnc_compress { "Zlib" } else { "Raw" };
+                                let enc_msg = build_encodings_msg(vnc_compress);
+                                writer
+                                    .write_all(&enc_msg)
+                                    .await
+                                    .map_err(|e| format!("VNC SetEncodings failed: {e}"))?;
+                                opt_applied = true;
+                                if fbu_in_flight {
+                                    pending_full_refresh = true;
+                                }
+                            }
+                        }
+                        if let Some(fps) = max_fps {
+                            min_frame_interval = if fps == 0 {
+                                Duration::ZERO
+                            } else {
+                                Duration::from_millis((1000 / fps.clamp(5, 60)) as u64)
+                            };
+                        }
+                        if let Some(vo) = view_only {
+                            vnc_view_only = vo;
+                        }
+                        // Only apply SetPixelFormat when no FramebufferUpdate is in flight so an
+                        // already-sent server frame cannot be decoded under the wrong pixel format.
+                        if !fbu_in_flight {
+                            if let Some(next_bpp) = pending_bpp.take() {
+                                bpp_mode = next_bpp;
+                                bytes_per_pixel = (bpp_mode / 8) as usize;
+                                let set_pf = build_pixel_format(bpp_mode);
+                                writer
+                                    .write_all(&set_pf)
+                                    .await
+                                    .map_err(|e| format!("VNC SetPixelFormat failed: {e}"))?;
+                                opt_applied = true;
+                            }
+                            if opt_applied {
+                                fbu_pending = false;
+                                send_fb_update_req(&mut writer, false, fb_w as u16, fb_h as u16).await?;
+                                fbu_in_flight = true;
+                            }
+                        }
+                        if opt_applied {
+                            let elapsed_ms = last_stat.elapsed().as_millis().max(1) as f32;
+                            let kb_per_sec = (bytes_in_sec as f32 * 1000.0 / elapsed_ms) / 1024.0;
+                            emit_event(
+                                sid,
+                                "update_quality_status",
+                                &[
+                                    ("fps", serde_json::json!(format!("{frames_in_sec}"))),
+                                    ("delay", serde_json::json!(format!("{rtt_ms}ms"))),
+                                    ("speed", serde_json::json!(format!("{kb_per_sec:.2}kB/s"))),
+                                    ("codec_format", serde_json::json!(format!("RFB {enc_label} {bpp_mode}b"))),
+                                ],
+                            );
+                        }
                     }
                     ProtoCmd::Mouse { mask, x, y, .. } => {
-                        if cfg.vnc_view_only {
+                        let ev_type = mask & 0x07;
+                        if vnc_view_only && ev_type != 2 {
                             continue;
                         }
-                        let ev_type = mask & 0x07;
                         let buttons = (mask >> 3) & 0x1f;
                         let px = x.clamp(0, (fb_w.saturating_sub(1)) as i32) as u16;
                         let py = y.clamp(0, (fb_h.saturating_sub(1)) as i32) as u16;
@@ -309,15 +350,21 @@ pub async fn run_session(
                         }
                     }
                     ProtoCmd::Key { name, down, press, alt, ctrl, shift, command } => {
-                        if cfg.vnc_view_only {
+                        if vnc_view_only {
                             continue;
                         }
-                        if let Some(ks) = name_to_x11_keysym(&name) {
+                        if let Some(seq) = special_combo_events(&name) {
+                            if press || down {
+                                for &(is_down, ks) in seq {
+                                    let _ = send_key_event(&mut writer, is_down, ks).await;
+                                }
+                            }
+                        } else if let Some(ks) = name_to_x11_keysym(&name) {
                             let _ = send_key_with_mods(&mut writer, ks, down, press, alt, ctrl, shift, command).await;
                         }
                     }
                     ProtoCmd::Text(text) => {
-                        if cfg.vnc_view_only {
+                        if vnc_view_only {
                             continue;
                         }
                         for ch in text.chars() {
@@ -342,10 +389,11 @@ pub async fn run_session(
                     _ => {}
                 }
             }
-            _ = &mut fbu_sleep, if fbu_pending => {
+            _ = &mut fbu_sleep, if fbu_pending && !fbu_in_flight => {
                 fbu_pending = false;
                 last_frame_time = Instant::now();
                 send_fb_update_req(&mut writer, fbu_incremental, fb_w as u16, fb_h as u16).await?;
+                fbu_in_flight = true;
             }
             read_res = reader.read_exact(&mut msg_type) => {
                 read_res.map_err(|e| format!("VNC read error: {e}"))?;
@@ -431,9 +479,22 @@ pub async fn run_session(
                                 }
                             }
                         }
+                        fbu_in_flight = false;
                         emit_rgba_frame(&fb, fb_w as u32, fb_h as u32);
                         frames_in_sec += 1;
-                        if last_stat.elapsed() >= Duration::from_secs(1) {
+                        let applied_pending_bpp = if let Some(next_bpp) = pending_bpp.take() {
+                            bpp_mode = next_bpp;
+                            bytes_per_pixel = (bpp_mode / 8) as usize;
+                            let set_pf = build_pixel_format(bpp_mode);
+                            writer
+                                .write_all(&set_pf)
+                                .await
+                                .map_err(|e| format!("VNC SetPixelFormat failed: {e}"))?;
+                            true
+                        } else {
+                            false
+                        };
+                        if applied_pending_bpp || last_stat.elapsed() >= Duration::from_secs(1) {
                             let elapsed_ms = last_stat.elapsed().as_millis().max(1) as f32;
                             let kb_per_sec = (bytes_in_sec as f32 * 1000.0 / elapsed_ms) / 1024.0;
                             emit_event(
@@ -446,17 +507,23 @@ pub async fn run_session(
                                     ("codec_format", serde_json::json!(format!("RFB {enc_label} {bpp_mode}b"))),
                                 ],
                             );
-                            frames_in_sec = 0;
-                            bytes_in_sec = 0;
-                            last_stat = Instant::now();
+                            if last_stat.elapsed() >= Duration::from_secs(1) {
+                                frames_in_sec = 0;
+                                bytes_in_sec = 0;
+                                last_stat = Instant::now();
+                            }
                         }
+                        let force_full =
+                            resized || applied_pending_bpp || std::mem::take(&mut pending_full_refresh);
                         let since_last = last_frame_time.elapsed();
-                        if min_frame_interval.is_zero() || since_last >= min_frame_interval {
+                        if force_full || min_frame_interval.is_zero() || since_last >= min_frame_interval {
                             last_frame_time = Instant::now();
-                            send_fb_update_req(&mut writer, !resized, fb_w as u16, fb_h as u16).await?;
+                            fbu_pending = false;
+                            send_fb_update_req(&mut writer, !force_full, fb_w as u16, fb_h as u16).await?;
+                            fbu_in_flight = true;
                         } else {
                             // Non-blocking frame pacing so input commands stay 0ms responsive.
-                            fbu_incremental = !resized;
+                            fbu_incremental = !force_full;
                             fbu_pending = true;
                             fbu_sleep.as_mut().reset(tokio::time::Instant::now() + (min_frame_interval - since_last));
                         }
@@ -490,6 +557,82 @@ pub async fn run_session(
     }
 
     Ok(())
+}
+
+fn normalize_bpp(depth: u8) -> u8 {
+    match depth {
+        8 => 8,
+        16 => 16,
+        _ => 32,
+    }
+}
+
+fn build_pixel_format(bpp_mode: u8) -> [u8; 20] {
+    match bpp_mode {
+        8 => [
+            0, 0, 0, 0,
+            8, 8, 0, 1,
+            0, 7,   // red-max = 7 (3 bits)
+            0, 7,   // green-max = 7 (3 bits)
+            0, 3,   // blue-max = 3 (2 bits)
+            5, 2, 0,
+            0, 0, 0,
+        ],
+        16 => [
+            0, 0, 0, 0,
+            16, 16, 0, 1,
+            0, 31,  // red-max = 31 (5 bits)
+            0, 63,  // green-max = 63 (6 bits)
+            0, 31,  // blue-max = 31 (5 bits)
+            11, 5, 0,
+            0, 0, 0,
+        ],
+        _ => [
+            0, 0, 0, 0,
+            32, 24, 0, 1,
+            0, 255,
+            0, 255,
+            0, 255,
+            0, 8, 16,
+            0, 0, 0,
+        ],
+    }
+}
+
+fn build_encodings_msg(compress: bool) -> Vec<u8> {
+    let encs: &[i32] = if compress {
+        &[ENC_COPYRECT, ENC_ZLIB, ENC_RAW, ENC_DESKTOP_SIZE]
+    } else {
+        &[ENC_COPYRECT, ENC_RAW, ENC_DESKTOP_SIZE]
+    };
+    let mut enc_msg = Vec::with_capacity(4 + encs.len() * 4);
+    enc_msg.push(2);
+    enc_msg.push(0);
+    enc_msg.extend_from_slice(&(encs.len() as u16).to_be_bytes());
+    for &enc in encs {
+        enc_msg.extend_from_slice(&enc.to_be_bytes());
+    }
+    enc_msg
+}
+
+fn special_combo_events(name: &str) -> Option<&'static [(bool, u32)]> {
+    match name {
+        "CTRL_ALT_DEL" => Some(&[
+            (true, 0xffe3),
+            (true, 0xffe9),
+            (true, 0xffff),
+            (false, 0xffff),
+            (false, 0xffe9),
+            (false, 0xffe3),
+        ]),
+        "LOCK_SCREEN" => Some(&[
+            (true, 0xffeb),
+            (true, 0x006c),
+            (false, 0x006c),
+            (false, 0xffeb),
+        ]),
+        _ => None,
+    }
 }
 
 async fn read_vnc_string<R: AsyncReadExt + Unpin>(stream: &mut R) -> Result<String, String> {
@@ -884,6 +1027,7 @@ fn name_to_x11_keysym(name: &str) -> Option<u32> {
         "VK_TAB" => Some(0xff09),
         "VK_RETURN" => Some(0xff0d),
         "VK_ESCAPE" => Some(0xff1b),
+        "VK_SPACE" | " " => Some(0x0020),
         "VK_DELETE" => Some(0xffff),
         "VK_HOME" => Some(0xff50),
         "VK_LEFT" => Some(0xff51),
@@ -900,8 +1044,34 @@ fn name_to_x11_keysym(name: &str) -> Option<u32> {
         "RControl" => Some(0xffe4),
         "VK_MENU" => Some(0xffe9),
         "RAlt" => Some(0xffea),
-        "Meta" => Some(0xffeb),
+        "Meta" | "Super" => Some(0xffeb),
         "RWin" => Some(0xffec),
+        "VK_OEM_MINUS" => Some(0x002d),
+        "VK_OEM_PLUS" => Some(0x003d),
+        "VK_OEM_1" => Some(0x003b),
+        "VK_OEM_2" => Some(0x002f),
+        "VK_OEM_3" => Some(0x0060),
+        "VK_OEM_4" => Some(0x005b),
+        "VK_OEM_5" => Some(0x005c),
+        "VK_OEM_6" => Some(0x005d),
+        "VK_OEM_7" => Some(0x0027),
+        "VK_OEM_COMMA" => Some(0x002c),
+        "VK_OEM_PERIOD" => Some(0x002e),
+        "VK_NUMPAD0" => Some(0xffb0),
+        "VK_NUMPAD1" => Some(0xffb1),
+        "VK_NUMPAD2" => Some(0xffb2),
+        "VK_NUMPAD3" => Some(0xffb3),
+        "VK_NUMPAD4" => Some(0xffb4),
+        "VK_NUMPAD5" => Some(0xffb5),
+        "VK_NUMPAD6" => Some(0xffb6),
+        "VK_NUMPAD7" => Some(0xffb7),
+        "VK_NUMPAD8" => Some(0xffb8),
+        "VK_NUMPAD9" => Some(0xffb9),
+        "VK_MULTIPLY" => Some(0xffaa),
+        "VK_ADD" => Some(0xffab),
+        "VK_SUBTRACT" => Some(0xffad),
+        "VK_DECIMAL" => Some(0xffae),
+        "VK_DIVIDE" => Some(0xffaf),
         "VK_F1" => Some(0xffbe),
         "VK_F2" => Some(0xffbf),
         "VK_F3" => Some(0xffc0),
@@ -921,5 +1091,104 @@ fn name_to_x11_keysym(name: &str) -> Option<u32> {
         "VK_PAUSE" => Some(0xff13),
         "VK_APPS" => Some(0xff67),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extended_keysyms() {
+        assert_eq!(name_to_x11_keysym("VK_SPACE"), Some(0x0020));
+        assert_eq!(name_to_x11_keysym(" "), Some(0x0020));
+        assert_eq!(name_to_x11_keysym("VK_NUMPAD0"), Some(0xffb0));
+        assert_eq!(name_to_x11_keysym("VK_NUMPAD9"), Some(0xffb9));
+        assert_eq!(name_to_x11_keysym("VK_ADD"), Some(0xffab));
+        assert_eq!(name_to_x11_keysym("VK_SUBTRACT"), Some(0xffad));
+        assert_eq!(name_to_x11_keysym("VK_MULTIPLY"), Some(0xffaa));
+        assert_eq!(name_to_x11_keysym("VK_DIVIDE"), Some(0xffaf));
+        assert_eq!(name_to_x11_keysym("VK_DECIMAL"), Some(0xffae));
+        assert_eq!(name_to_x11_keysym("Super"), Some(0xffeb));
+        assert_eq!(name_to_x11_keysym("VK_OEM_MINUS"), Some(0x002d));
+        assert_eq!(name_to_x11_keysym("VK_OEM_PLUS"), Some(0x003d));
+        assert_eq!(name_to_x11_keysym("VK_OEM_1"), Some(0x003b));
+        assert_eq!(name_to_x11_keysym("VK_OEM_2"), Some(0x002f));
+        assert_eq!(name_to_x11_keysym("VK_OEM_3"), Some(0x0060));
+        assert_eq!(name_to_x11_keysym("VK_OEM_4"), Some(0x005b));
+        assert_eq!(name_to_x11_keysym("VK_OEM_5"), Some(0x005c));
+        assert_eq!(name_to_x11_keysym("VK_OEM_6"), Some(0x005d));
+        assert_eq!(name_to_x11_keysym("VK_OEM_7"), Some(0x0027));
+        assert_eq!(name_to_x11_keysym("VK_OEM_COMMA"), Some(0x002c));
+        assert_eq!(name_to_x11_keysym("VK_OEM_PERIOD"), Some(0x002e));
+    }
+
+    #[test]
+    fn test_special_combos() {
+        assert_eq!(
+            special_combo_events("CTRL_ALT_DEL"),
+            Some(&[
+                (true, 0xffe3),
+                (true, 0xffe9),
+                (true, 0xffff),
+                (false, 0xffff),
+                (false, 0xffe9),
+                (false, 0xffe3),
+            ][..])
+        );
+        assert_eq!(
+            special_combo_events("LOCK_SCREEN"),
+            Some(&[
+                (true, 0xffeb),
+                (true, 0x006c),
+                (false, 0x006c),
+                (false, 0xffeb),
+            ][..])
+        );
+        assert_eq!(special_combo_events("VK_RETURN"), None);
+    }
+
+    #[test]
+    fn test_build_pixel_format_and_encodings() {
+        let pf8 = build_pixel_format(8);
+        assert_eq!(pf8.len(), 20);
+        assert_eq!(pf8[0], 0);
+        assert_eq!(pf8[4], 8);
+        assert_eq!(pf8[5], 8);
+        assert_eq!(pf8[9], 7);
+        assert_eq!(pf8[11], 7);
+        assert_eq!(pf8[13], 3);
+
+        let pf16 = build_pixel_format(16);
+        assert_eq!(pf16.len(), 20);
+        assert_eq!(pf16[4], 16);
+        assert_eq!(pf16[5], 16);
+        assert_eq!(pf16[9], 31);
+        assert_eq!(pf16[11], 63);
+        assert_eq!(pf16[13], 31);
+
+        let pf32 = build_pixel_format(32);
+        assert_eq!(pf32.len(), 20);
+        assert_eq!(pf32[4], 32);
+        assert_eq!(pf32[5], 24);
+        assert_eq!(&pf32[14..17], &[0, 8, 16]);
+
+        let enc_zlib = build_encodings_msg(true);
+        assert_eq!(enc_zlib.len(), 4 + 4 * 4);
+        assert_eq!(enc_zlib[0], 2);
+        assert_eq!(u16::from_be_bytes([enc_zlib[2], enc_zlib[3]]), 4);
+        assert_eq!(
+            i32::from_be_bytes([enc_zlib[8], enc_zlib[9], enc_zlib[10], enc_zlib[11]]),
+            ENC_ZLIB
+        );
+
+        let enc_raw = build_encodings_msg(false);
+        assert_eq!(enc_raw.len(), 4 + 3 * 4);
+        assert_eq!(enc_raw[0], 2);
+        assert_eq!(u16::from_be_bytes([enc_raw[2], enc_raw[3]]), 3);
+        assert_eq!(
+            i32::from_be_bytes([enc_raw[8], enc_raw[9], enc_raw[10], enc_raw[11]]),
+            ENC_RAW
+        );
     }
 }

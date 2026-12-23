@@ -1,0 +1,167 @@
+# PR 合并自动发版：
+# 当 PR 合并到 main 且本次变更升级了 harmonyos/AppScope/app.json5 的 versionName 时，
+# 自动创建 annotated tag v<versionName> 并直接调用 release.yml 发布 GitHub Release。
+#
+# 为什么通过 workflow_call 直接调用 release.yml 而不是依赖 push tag 触发：
+# GitHub Actions 默认用 GITHUB_TOKEN 推送的 tag 不会再触发其他 on.push.tags workflow
+# （防循环保护）。用 workflow_call 既无需配置长期 PAT，又能与手动推 v* tag 共用同一份
+# release.yml 流水线。
+name: PR Auto Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: pr-auto-release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: 检测版本升级并打标
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      tag: ${{ steps.check.outputs.tag }}
+      pr_number: ${{ steps.check.outputs.pr_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 检查 app.json5 版本变化并创建 tag
+        id: check
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          read_app_ver() {
+            python3 - "$1" <<'PY'
+          import json, re, sys
+          raw = sys.argv[1]
+          raw = re.sub(r"/\*.*?\*/", "", raw, flags=re.S)
+          raw = re.sub(r"//.*", "", raw)
+          raw = re.sub(r",(\s*[}\]])", r"\1", raw)
+          app = json.loads(raw).get("app", {})
+          print(f"{app.get('versionName', '')} {app.get('versionCode', 0)}")
+          PY
+          }
+
+          read -r curr_ver curr_code < <(read_app_ver "$(cat harmonyos/AppScope/app.json5)")
+          echo "curr_ver=$curr_ver curr_code=$curr_code before=$BEFORE_SHA"
+
+          if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" == "0000000000000000000000000000000000000000" ]]; then
+            echo "无法确定变更前提交，跳过自动发版"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! git cat-file -e "${BEFORE_SHA}:harmonyos/AppScope/app.json5" 2>/dev/null; then
+            echo "变更前提交中不存在 harmonyos/AppScope/app.json5，跳过自动发版"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          read -r prev_ver prev_code < <(read_app_ver "$(git show "${BEFORE_SHA}:harmonyos/AppScope/app.json5")")
+          echo "prev_ver=$prev_ver prev_code=$prev_code"
+
+          if [[ "$curr_ver" == "$prev_ver" ]]; then
+            echo "app.json5 versionName 未变化（$curr_ver），跳过自动发版"
+            echo "ℹ️ 本次合入未修改 \`harmonyos/AppScope/app.json5\` 版本号（\`${curr_ver}\`），跳过自动发版。" >> "$GITHUB_STEP_SUMMARY"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ ! "$curr_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::app.json5 的 versionName 不是合法 semver：$curr_ver"
+            exit 1
+          fi
+
+          python3 - "$prev_ver" "$curr_ver" <<'PY'
+          import re, sys
+
+          def parse_ver(v: str):
+              m = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-.]([0-9A-Za-z.]+))?", v)
+              if not m:
+                  return None
+              core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+              pre = m.group(4)
+              if pre is None:
+                  return (core, 1, ())
+              parts = []
+              for tok in pre.split("."):
+                  if tok.isdigit():
+                      parts.append((0, int(tok), ""))
+                  else:
+                      parts.append((1, 0, tok))
+              return (core, 0, tuple(parts))
+
+          prev_parsed = parse_ver(sys.argv[1])
+          curr_parsed = parse_ver(sys.argv[2])
+          if curr_parsed is None:
+              raise SystemExit(f"::error::app.json5 的 versionName 无法解析：{sys.argv[2]}")
+          if prev_parsed is not None and curr_parsed <= prev_parsed:
+              raise SystemExit(
+                  f"::error::app.json5 的 versionName ({sys.argv[2]}) 必须大于上一版本 ({sys.argv[1]})"
+              )
+          PY
+
+          if ! [[ "$curr_code" =~ ^[0-9]+$ && "$prev_code" =~ ^[0-9]+$ ]] || (( curr_code <= prev_code )); then
+            echo "::error::app.json5 的 versionCode ($curr_code) 必须大于上一版本 ($prev_code)"
+            exit 1
+          fi
+
+          pr_number="$(gh api "repos/${REPO}/commits/${CURRENT_SHA}/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main")] | sort_by(.merged_at) | last | .number // empty' 2>/dev/null || true)"
+          echo "pr_number=${pr_number:-none}"
+
+          tag="v${curr_ver}"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            tag_commit="$(git rev-parse "${tag}^{commit}")"
+            if [[ "$tag_commit" == "$CURRENT_SHA" ]] && ! gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+              echo "tag ${tag} 已指向当前提交但缺少 Release，补执行 Release 流水线"
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+              echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+              echo "pr_number=${pr_number}" >> "$GITHUB_OUTPUT"
+              echo "🔁 tag \`${tag}\` 已存在且指向当前提交，检测到缺失 Release，开始补发。" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::warning::tag ${tag} 已存在，跳过重复发版"
+            echo "⚠️ tag \`${tag}\` 已存在，跳过重复发版。" >> "$GITHUB_STEP_SUMMARY"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          tag_msg="Release ${tag}"
+          if [[ -n "$pr_number" ]]; then
+            tag_msg="Release ${tag} (PR #${pr_number})"
+          fi
+
+          git tag -a "$tag" -m "$tag_msg" "$CURRENT_SHA"
+          git push origin "refs/tags/${tag}"
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "pr_number=${pr_number}" >> "$GITHUB_OUTPUT"
+          echo "🚀 已自动创建并推送 tag \`${tag}\`（版本 \`${prev_ver}\`/\`${prev_code}\` → \`${curr_ver}\`/\`${curr_code}\`），开始执行 Release 流水线。" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: 执行正式发布
+    needs: [detect]
+    if: needs.detect.outputs.should_release == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.detect.outputs.tag }}
+      pr_number: ${{ needs.detect.outputs.pr_number }}

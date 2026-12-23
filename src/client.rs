@@ -3496,7 +3496,7 @@ impl LoginConfigHandler {
     /// # Arguments
     ///
     /// * `ignore_default` - If `true`, ignore the default value of the option.
-    fn get_option_message(&self, ignore_default: bool) -> Option<OptionMessage> {
+    pub(crate) fn get_option_message(&self, ignore_default: bool) -> Option<OptionMessage> {
         if self.conn_type.eq(&ConnType::PORT_FORWARD)
             || self.conn_type.eq(&ConnType::RDP)
             || self.conn_type.eq(&ConnType::FILE_TRANSFER)
@@ -3517,13 +3517,20 @@ impl LoginConfigHandler {
             msg.image_quality = q.into();
         } else if q == "custom" {
             let config = self.load_config();
+            #[cfg(any(not(target_env = "ohos"), feature = "flutter"))]
             let allow_more = !crate::using_public_server() || self.direct == Some(true);
             let quality = if config.custom_image_quality.is_empty() {
                 50
             } else {
+                #[allow(unused_mut)]
                 let mut quality = config.custom_image_quality[0];
+                #[cfg(not(target_env = "ohos"))]
                 if !allow_more && quality > 100 {
                     quality = 50;
+                }
+                #[cfg(target_env = "ohos")]
+                {
+                    quality = quality.clamp(10, 2000);
                 }
                 quality
             };
@@ -3540,15 +3547,9 @@ impl LoginConfigHandler {
         }
         #[cfg(target_env = "ohos")]
         if let Some(custom_fps) = self.options.get("custom-fps") {
-            let allow_more = !crate::using_public_server() || self.direct == Some(true);
-            let mut custom_fps = custom_fps.parse().unwrap_or(30);
-            if !allow_more && custom_fps > 30 {
-                custom_fps = 30;
-            }
-            if (5..=120).contains(&custom_fps) {
-                msg.custom_fps = custom_fps;
-                *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
-            }
+            let custom_fps = custom_fps.parse::<i32>().unwrap_or(30).clamp(5, 120);
+            msg.custom_fps = custom_fps;
+            *self.custom_fps.lock().unwrap_or_else(|e| e.into_inner()) = Some(custom_fps as _);
         }
         let view_only = self.get_toggle_option("view-only");
         if view_only {
@@ -4208,6 +4209,31 @@ pub fn start_video_thread<F, T>(
                             let format_changed = handler.decoder.format() != format;
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
+                                    #[cfg(target_env = "ohos")]
+                                    let decode_elapsed = start.elapsed();
+                                    #[cfg(target_env = "ohos")]
+                                    if !pixelbuffer {
+                                        let delta = handler
+                                            .decoder
+                                            .take_ohos_rendered_delta()
+                                            .unwrap_or(1);
+                                        for _ in 0..delta {
+                                            video_callback(
+                                                display,
+                                                &mut handler.rgb,
+                                                handler.texture.texture,
+                                                false,
+                                            );
+                                        }
+                                    } else {
+                                        video_callback(
+                                            display,
+                                            &mut handler.rgb,
+                                            handler.texture.texture,
+                                            pixelbuffer,
+                                        );
+                                    }
+                                    #[cfg(not(target_env = "ohos"))]
                                     video_callback(
                                         display,
                                         &mut handler.rgb,
@@ -4221,15 +4247,34 @@ pub fn start_video_thread<F, T>(
                                         *chroma.write().unwrap() = tmp_chroma;
                                     }
 
+                                    #[cfg(not(target_env = "ohos"))]
+                                    let decode_elapsed = start.elapsed();
                                     // fps calculation
                                     fps_calculate(
                                         &mut skip_beginning,
                                         &fps,
                                         format_changed,
-                                        start.elapsed(),
+                                        decode_elapsed,
                                         &mut count,
                                         &mut duration,
                                     );
+                                }
+                                #[cfg(target_env = "ohos")]
+                                Ok(false) => {
+                                    if !pixelbuffer {
+                                        if let Some(delta) =
+                                            handler.decoder.take_ohos_rendered_delta()
+                                        {
+                                            for _ in 0..delta {
+                                                video_callback(
+                                                    display,
+                                                    &mut handler.rgb,
+                                                    handler.texture.texture,
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                                 Err(e) => {
                                     // This is a simple workaround.
@@ -4344,9 +4389,10 @@ fn fps_calculate(
     }
     *duration += elapsed;
     *count += 1;
-    let ms = duration.as_millis();
-    if *count % 10 == 0 && ms > 0 {
-        *fps.write().unwrap() = Some((*count as usize) * 1000 / (ms as usize));
+    let us = duration.as_micros();
+    if *count % 10 == 0 && us > 0 {
+        let measured = ((*count as u128) * 1_000_000 / us).clamp(1, 1000) as usize;
+        *fps.write().unwrap_or_else(|e| e.into_inner()) = Some(measured);
     }
     // Clear to get real-time fps
     if *count >= 30 {

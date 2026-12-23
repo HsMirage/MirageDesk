@@ -1956,12 +1956,16 @@ impl<T: InvokeUiSession> Interface for Session<T> {
 
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {
         if !t.from_client {
+            let delay = t.last_delay as _;
+            let target_bitrate = t.target_bitrate as _;
+            // Echo TestDelay before marshalling UI callbacks so RTT probes do
+            // not pick up NAPI/JSON overhead.
+            handle_test_delay(t, peer).await;
             self.update_quality_status(QualityStatus {
-                delay: Some(t.last_delay as _),
-                target_bitrate: Some(t.target_bitrate as _),
+                delay: Some(delay),
+                target_bitrate: Some(target_bitrate),
                 ..Default::default()
             });
-            handle_test_delay(t, peer).await;
         }
     }
 

@@ -108,6 +108,105 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    #[cfg(target_env = "ohos")]
+    quality_guard: OhosQualityGuard,
+}
+
+#[cfg(any(target_env = "ohos", test))]
+#[derive(Default, Debug)]
+struct OhosQualityGuard {
+    good_delay_streak: u8,
+    low_bitrate_since: Option<Instant>,
+    peak_target_bitrate: u32,
+    last_reassert: Option<Instant>,
+    reassert_attempts: u8,
+    backoff_until: Option<Instant>,
+}
+
+#[cfg(any(target_env = "ohos", test))]
+impl OhosQualityGuard {
+    const GOOD_DELAY_MS: u32 = 80;
+    const HIGH_DELAY_MS: u32 = 150;
+    const MIN_GOOD_STREAK: u8 = 5;
+    const LOW_BITRATE_HOLD: Duration = Duration::from_secs(5);
+    const REASSERT_COOLDOWN: Duration = Duration::from_secs(15);
+    const REASSERT_MAX_ATTEMPTS: u8 = 3;
+    const REASSERT_WATCH_WINDOW: Duration = Duration::from_secs(5);
+    const BACKOFF_DURATION: Duration = Duration::from_secs(60);
+
+    fn reset_peak(&mut self) {
+        self.good_delay_streak = 0;
+        self.low_bitrate_since = None;
+        self.peak_target_bitrate = 0;
+        self.last_reassert = None;
+        self.reassert_attempts = 0;
+        self.backoff_until = None;
+    }
+
+    fn on_test_delay(
+        &mut self,
+        now: Instant,
+        delay_ms: u32,
+        target_bitrate: u32,
+        max_queue_len: usize,
+    ) -> bool {
+        if let Some(last) = self.last_reassert {
+            if now.saturating_duration_since(last) <= Self::REASSERT_WATCH_WINDOW
+                && delay_ms >= Self::HIGH_DELAY_MS
+            {
+                // Link genuinely congested right after reasserting quality; back off.
+                self.backoff_until = Some(now + Self::BACKOFF_DURATION);
+                self.good_delay_streak = 0;
+                self.low_bitrate_since = None;
+                self.reassert_attempts = 0;
+                return false;
+            }
+        }
+        if delay_ms < Self::GOOD_DELAY_MS && max_queue_len <= 1 {
+            self.good_delay_streak = self.good_delay_streak.saturating_add(1);
+        } else {
+            self.good_delay_streak = 0;
+            self.low_bitrate_since = None;
+            return false;
+        }
+        if target_bitrate == 0 {
+            return false;
+        }
+        if target_bitrate > self.peak_target_bitrate {
+            self.peak_target_bitrate = target_bitrate;
+            self.low_bitrate_since = None;
+            self.reassert_attempts = 0;
+            return false;
+        }
+        if (target_bitrate as u64) * 100 >= (self.peak_target_bitrate as u64) * 80 {
+            self.low_bitrate_since = None;
+            return false;
+        }
+        let low_since = *self.low_bitrate_since.get_or_insert(now);
+        if self.good_delay_streak < Self::MIN_GOOD_STREAK
+            || now.saturating_duration_since(low_since) < Self::LOW_BITRATE_HOLD
+        {
+            return false;
+        }
+        if self.backoff_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        let cooldown = if self.reassert_attempts >= Self::REASSERT_MAX_ATTEMPTS {
+            Self::BACKOFF_DURATION
+        } else {
+            Self::REASSERT_COOLDOWN
+        };
+        if self
+            .last_reassert
+            .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
+        {
+            return false;
+        }
+        self.last_reassert = Some(now);
+        self.low_bitrate_since = None;
+        self.reassert_attempts = self.reassert_attempts.saturating_add(1);
+        true
+    }
 }
 
 #[derive(Default)]
@@ -163,6 +262,8 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            #[cfg(target_env = "ohos")]
+            quality_guard: Default::default(),
         }
     }
 
@@ -918,6 +1019,14 @@ impl<T: InvokeUiSession> Remote<T> {
                         Some(misc::Union::Option(ref option)) => {
                             if option.custom_fps > 0 {
                                 self.last_auto_fps = None;
+                            }
+                            #[cfg(target_env = "ohos")]
+                            if option.image_quality.enum_value()
+                                .is_ok_and(|q| q != ImageQuality::NotSet)
+                                || option.custom_image_quality > 0
+                                || option.supported_decoding.is_some()
+                            {
+                                self.quality_guard.reset_peak();
                             }
                         }
                         Some(misc::Union::RefreshVideo(_)) => {
@@ -1686,6 +1795,104 @@ impl<T: InvokeUiSession> Remote<T> {
         let Some(min_decode_fps) = min_decode_fps else {
             return;
         };
+        #[cfg(target_env = "ohos")]
+        {
+            let has_backlog = self
+                .video_threads
+                .iter()
+                .filter(|v| v.1.fps_control.inactive_counter < inactive_threshold)
+                .any(|v| {
+                    let len = v.1.video_queue.read().unwrap_or_else(|e| e.into_inner()).len();
+                    let dfps = v
+                        .1
+                        .decode_fps
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or(custom_fps);
+                    len > std::cmp::max(3, dfps / 4)
+                });
+            let all_drained = self
+                .video_threads
+                .iter()
+                .filter(|v| v.1.fps_control.inactive_counter < inactive_threshold)
+                .all(|v| v.1.video_queue.read().unwrap_or_else(|e| e.into_inner()).len() <= 1);
+            if self.last_auto_fps.is_none() && max_queue_len <= 2 {
+                self.last_auto_fps = Some(custom_fps);
+                return;
+            }
+            let current = self.last_auto_fps.unwrap_or(custom_fps);
+            let floor_fps = std::cmp::min(custom_fps, std::cmp::max(5, std::cmp::min(15, min_decode_fps)));
+            let next_fps = if has_backlog {
+                self.video_threads.values_mut().for_each(|v| {
+                    v.fps_control.idle_counter = 0;
+                });
+                let cong_cap = if max_queue_len > min_decode_fps {
+                    min_decode_fps / 2
+                } else {
+                    min_decode_fps * 9 / 10
+                };
+                cong_cap.clamp(floor_fps, custom_fps)
+            } else if all_drained && current < custom_fps {
+                let mut ready = false;
+                for thread in self.video_threads.values_mut() {
+                    if thread.fps_control.inactive_counter >= inactive_threshold {
+                        continue;
+                    }
+                    thread.fps_control.idle_counter =
+                        thread.fps_control.idle_counter.saturating_add(1);
+                    if thread.fps_control.idle_counter >= 2 {
+                        ready = true;
+                    }
+                }
+                if ready {
+                    custom_fps
+                } else {
+                    current
+                }
+            } else {
+                if all_drained {
+                    for thread in self.video_threads.values_mut() {
+                        thread.fps_control.idle_counter =
+                            thread.fps_control.idle_counter.saturating_add(1);
+                    }
+                }
+                current
+            };
+            if next_fps != current {
+                let mut misc = Misc::new();
+                misc.set_option(OptionMessage {
+                    custom_fps: next_fps as _,
+                    ..Default::default()
+                });
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                allow_err!(peer.send(&msg).await);
+                log::info!("ohos fps_control set fps to {next_fps} (target {custom_fps})");
+                self.last_auto_fps = Some(next_fps);
+            }
+            for (display, thread) in self.video_threads.iter_mut() {
+                let ctl = &mut thread.fps_control;
+                let video_queue = thread.video_queue.read().unwrap_or_else(|e| e.into_inner());
+                let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
+                if ctl.refresh_times < 20
+                    && video_queue.len() > tolerable
+                    && (ctl.refresh_times == 0
+                        || ctl
+                            .last_refresh_instant
+                            .map(|t| t.elapsed().as_secs() > 10)
+                            .unwrap_or(false))
+                {
+                    drop(video_queue);
+                    self.handler.refresh_video(*display as _);
+                    log::info!("Refresh display {} to reduce delay", display);
+                    ctl.refresh_times += 1;
+                    ctl.last_refresh_instant = Some(Instant::now());
+                }
+            }
+            return;
+        }
+        #[cfg(not(target_env = "ohos"))]
+        {
         let mut limited_fps = if direct {
             min_decode_fps * 9 / 10 // 30 got 27
         } else {
@@ -1763,6 +1970,80 @@ impl<T: InvokeUiSession> Remote<T> {
                 ctl.last_refresh_instant = Some(Instant::now());
             }
         }
+        }
+    }
+
+    #[cfg(target_env = "ohos")]
+    async fn maybe_reassert_ohos_quality(&mut self, t: &TestDelay, peer: &mut Stream) {
+        let max_queue_len = self
+            .video_threads
+            .values()
+            .map(|v| v.video_queue.read().unwrap_or_else(|e| e.into_inner()).len())
+            .max()
+            .unwrap_or_default();
+        let delay_ms = t.last_delay.max(0) as u32;
+        let target_bitrate = t.target_bitrate.max(0) as u32;
+        if !self
+            .quality_guard
+            .on_test_delay(Instant::now(), delay_ms, target_bitrate, max_queue_len)
+        {
+            return;
+        }
+        let Some((img_quality, custom_quality, custom_fps)) = self
+            .handler
+            .lc
+            .read()
+            .ok()
+            .map(|lc| {
+                let iq = match lc.image_quality.as_str() {
+                    "low" => ImageQuality::Low,
+                    "best" => ImageQuality::Best,
+                    "balanced" => ImageQuality::Balanced,
+                    _ => ImageQuality::NotSet,
+                };
+                let cq = if lc.image_quality == "custom" {
+                    lc.custom_image_quality
+                        .first()
+                        .copied()
+                        .unwrap_or(50)
+                        .clamp(10, 2000)
+                        << 8
+                } else {
+                    0
+                };
+                let fps = lc
+                    .options
+                    .get("custom-fps")
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .map(|f| f.clamp(5, 120))
+                    .unwrap_or(0);
+                (iq, cq, fps)
+            })
+        else {
+            return;
+        };
+        let mut reassert = OptionMessage::new();
+        reassert.image_quality = img_quality.into();
+        reassert.custom_image_quality = custom_quality;
+        reassert.custom_fps = custom_fps;
+        if img_quality == ImageQuality::NotSet
+            && reassert.custom_image_quality == 0
+            && reassert.custom_fps == 0
+        {
+            return;
+        }
+        let mut misc = Misc::new();
+        misc.set_option(reassert);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        // Send without RefreshVideo to let the peer restore its ABR ratio smoothly.
+        allow_err!(peer.send(&msg).await);
+        if custom_fps > 0 {
+            self.last_auto_fps = Some(custom_fps as usize);
+        }
+        log::info!(
+            "ohos quality guard reasserted target quality/fps (delay={delay_ms}ms, bitrate={target_bitrate}kbps)"
+        );
     }
 
     fn check_view_camera_support(&self, peer_version: &str, peer_platform: &str) -> bool {
@@ -2468,6 +2749,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(misc::Union::SwitchDisplay(s)) => {
+                        #[cfg(target_env = "ohos")]
+                        self.quality_guard.reset_peak();
                         self.handler.handle_peer_switch_display(&s);
                         if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {
                             thread.video_sender.send(MediaData::Reset).ok();
@@ -2616,7 +2899,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
+                    #[cfg(target_env = "ohos")]
+                    let probe = (!t.from_client).then(|| t.clone());
                     self.handler.handle_test_delay(t, peer).await;
+                    #[cfg(target_env = "ohos")]
+                    if let Some(probe) = probe {
+                        self.maybe_reassert_ohos_quality(&probe, peer).await;
+                    }
                 }
                 Some(message::Union::AudioFrame(frame)) => {
                     if !self.handler.lc.read().unwrap().disable_audio.v {
@@ -3465,5 +3754,53 @@ mod kept_cursor_tests {
         let mut bomb = compressed(4, 4);
         bomb.colors = hbb_common::compress::compress(&vec![0u8; 1 << 20]).into();
         assert!(kept_cursor_rgba(bomb).is_err(), "more pixels than its size");
+    }
+}
+
+#[cfg(test)]
+mod ohos_quality_guard_tests {
+    use super::*;
+
+    #[test]
+    fn reasserts_when_low_delay_link_is_held_below_peak_bitrate() {
+        let mut guard = OhosQualityGuard::default();
+        let t0 = Instant::now();
+        assert!(!guard.on_test_delay(t0, 25, 4000, 0));
+        for i in 1..=4 {
+            assert!(!guard.on_test_delay(t0 + Duration::from_secs(i), 25, 2500, 0));
+        }
+        assert!(guard.on_test_delay(t0 + Duration::from_secs(6), 25, 2500, 0));
+        // Cooldown suppresses an immediate duplicate.
+        assert!(!guard.on_test_delay(t0 + Duration::from_secs(10), 25, 2500, 0));
+    }
+
+    #[test]
+    fn does_not_reassert_under_high_delay_or_queue_backlog() {
+        let mut guard = OhosQualityGuard::default();
+        let t0 = Instant::now();
+        assert!(!guard.on_test_delay(t0, 20, 4000, 0));
+        for i in 1..=8 {
+            assert!(!guard.on_test_delay(t0 + Duration::from_secs(i), 120, 2000, 0));
+            assert!(!guard.on_test_delay(t0 + Duration::from_secs(i), 20, 2000, 3));
+        }
+    }
+
+    #[test]
+    fn backs_off_when_delay_spikes_after_reassert_and_resets_on_change() {
+        let mut guard = OhosQualityGuard::default();
+        let t0 = Instant::now();
+        guard.on_test_delay(t0, 20, 4000, 0);
+        for i in 1..=4 {
+            guard.on_test_delay(t0 + Duration::from_secs(i), 20, 2000, 0);
+        }
+        assert!(guard.on_test_delay(t0 + Duration::from_secs(6), 20, 2000, 0));
+        // Congestion right after reassert triggers 60s backoff.
+        assert!(!guard.on_test_delay(t0 + Duration::from_secs(8), 200, 2000, 0));
+        for i in 10..=40 {
+            assert!(!guard.on_test_delay(t0 + Duration::from_secs(i), 20, 2000, 0));
+        }
+        guard.reset_peak();
+        guard.on_test_delay(t0 + Duration::from_secs(41), 20, 3000, 0);
+        assert_eq!(guard.peak_target_bitrate, 3000);
     }
 }

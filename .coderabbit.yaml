@@ -1,0 +1,67 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# MirageDesk CodeRabbit 自动审查配置
+language: "zh-CN"
+early_access: false
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  high_level_summary_in_walkthrough: false
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  changed_files_summary: true
+  sequence_diagrams: true
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+  path_filters:
+    - "!**/Cargo.lock"
+    - "!**/package-lock.json"
+    - "!*.hap"
+    - "!*.app"
+    - "!*.so"
+    - "!harmonyos/entry/build/**"
+    - "!harmonyos/entry/libs/**"
+    - "!flutter/**"
+    - "!docs/images/**"
+  path_instructions:
+    - path: "harmonyos/entry/src/main/ets/**"
+      instructions: >-
+        重点检查 ArkTS 严格类型安全（避免 any/unknown、显式空值处理）、ForEach 键稳定性、
+        @State/@Prop 状态刷新与资源清理（定时器、displaySync、窗口监听），以及窄屏布局防溢出。
+    - path: "harmonyos/entry/src/main/resources/**"
+      instructions: >-
+        确保 base/element/string.json 与 zh_CN/element/string.json 键集合完全对称且无重复键。
+    - path: "libs/scrap/src/ohos/**"
+      instructions: >-
+        重点检查 OHCodec/NativeWindow 并发锁与回调生命周期、缓冲区释放防泄漏、unsafe FFI 边界
+        以及高帧率渲染队列与卡死检测逻辑。
+    - path: "src/ohos_protocols/**"
+      instructions: >-
+        重点检查异步任务边界（禁止在 Tokio 中阻塞或嵌套 runtime）、协议状态机竞态、
+        错误显式处理（禁止生产代码 unwrap/expect）与敏感凭据脱敏。
+    - path: "src/ohos_ffi.rs"
+      instructions: >-
+        重点检查 C FFI 空指针/UTF-8 校验、所有权与生命周期管理，以及与 ArkTS 桥接层契约一致性。
+    - path: "src/client/**"
+      instructions: >-
+        重点检查 OHOS 专属改动是否 cleanly #[cfg(target_env = "ohos")] 隔离，避免影响非 OHOS 平台路径，
+        以及避免在高频循环中无节流打印 debug 及以上日志。
+    - path: ".github/workflows/**"
+      instructions: >-
+        重点检查 GitHub Actions 权限最小化、命令注入风险（不可信输入须经 env 传递）、
+        版本号一致性与签名前后凭据隔离。
+    - path: "harmonyos/AppScope/app.json5"
+      instructions: >-
+        如果修改了 versionName，请确认 versionCode 同步递增；合并到 main 后将自动打
+        v<versionName> tag 并触发 GitHub Release。
+
+chat:
+  auto_reply: true

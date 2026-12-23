@@ -65,6 +65,7 @@ export class ControlSettings {
   sshTimeoutSec: number = 300;             // 0 (never) | 300 | 600 | 1800
   sshAuthMode: string = 'auto';            // 'auto' | 'key' | 'password'
   sshTheme: string = 'ink';                // 'ink' | 'emerald' | 'amber' | 'paper'
+  sshSnippetsJson: string = '';            // JSON array of custom SSH snippets
   // Moonlight / Sunshine defaults
   mlRes: string = '1920x1080';             // '1280x720' | '1920x1080' | '2560x1440' | '3840x2160'
   mlFps: number = 60;                      // 30 | 60 | 90 | 120
@@ -129,6 +130,7 @@ export class ControlSettings {
     s.sshTimeoutSec = this.sshTimeoutSec;
     s.sshAuthMode = this.sshAuthMode;
     s.sshTheme = this.sshTheme;
+    s.sshSnippetsJson = this.sshSnippetsJson;
     s.mlRes = this.mlRes;
     s.mlFps = this.mlFps;
     s.mlBitrateKbps = this.mlBitrateKbps;
@@ -210,6 +212,7 @@ class AppPrefsStore {
       s.sshTimeoutSec = p.getSync('sshTimeoutSec', s.sshTimeoutSec) as number;
       s.sshAuthMode = p.getSync('sshAuthMode', s.sshAuthMode) as string;
       s.sshTheme = p.getSync('sshTheme', s.sshTheme) as string;
+      s.sshSnippetsJson = p.getSync('sshSnippetsJson', s.sshSnippetsJson) as string;
       s.mlRes = p.getSync('mlRes', s.mlRes) as string;
       s.mlFps = p.getSync('mlFps', s.mlFps) as number;
       s.mlBitrateKbps = p.getSync('mlBitrateKbps', s.mlBitrateKbps) as number;
@@ -283,6 +286,7 @@ class AppPrefsStore {
         p.putSync('sshTimeoutSec', next.sshTimeoutSec);
         p.putSync('sshAuthMode', next.sshAuthMode);
         p.putSync('sshTheme', next.sshTheme);
+        p.putSync('sshSnippetsJson', next.sshSnippetsJson);
         p.putSync('mlRes', next.mlRes);
         p.putSync('mlFps', next.mlFps);
         p.putSync('mlBitrateKbps', next.mlBitrateKbps);
