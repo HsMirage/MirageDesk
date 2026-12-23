@@ -202,9 +202,7 @@ pub async fn run_session(
     // Initial full framebuffer request
     send_fb_update_req(&mut writer, false, fb_w as u16, fb_h as u16).await?;
     let mut fbu_in_flight = true;
-    let mut fbu_in_flight_incremental = false;
     let mut pending_bpp: Option<u8> = None;
-    let mut pending_compress: Option<bool> = None;
     let mut pending_full_refresh = false;
 
     let mut fb = vec![0u8; fb_w * fb_h * 4];
@@ -239,10 +237,9 @@ pub async fn run_session(
                     ProtoCmd::Close => break,
                     ProtoCmd::Refresh => {
                         fbu_pending = false;
-                        if !fbu_in_flight || (fbu_in_flight_incremental && pending_bpp.is_none()) {
+                        if !fbu_in_flight {
                             send_fb_update_req(&mut writer, false, fb_w as u16, fb_h as u16).await?;
                             fbu_in_flight = true;
-                            fbu_in_flight_incremental = false;
                         } else {
                             pending_full_refresh = true;
                         }
@@ -253,6 +250,7 @@ pub async fn run_session(
                         max_fps,
                         view_only,
                     } => {
+                        let mut opt_applied = false;
                         if let Some(depth) = color_depth {
                             let next_bpp = normalize_bpp(depth);
                             if next_bpp != bpp_mode {
@@ -263,9 +261,17 @@ pub async fn run_session(
                         }
                         if let Some(c) = compress {
                             if c != vnc_compress {
-                                pending_compress = Some(c);
-                            } else {
-                                pending_compress = None;
+                                vnc_compress = c;
+                                enc_label = if vnc_compress { "Zlib" } else { "Raw" };
+                                let enc_msg = build_encodings_msg(vnc_compress);
+                                writer
+                                    .write_all(&enc_msg)
+                                    .await
+                                    .map_err(|e| format!("VNC SetEncodings failed: {e}"))?;
+                                opt_applied = true;
+                                if fbu_in_flight {
+                                    pending_full_refresh = true;
+                                }
                             }
                         }
                         if let Some(fps) = max_fps {
@@ -278,9 +284,9 @@ pub async fn run_session(
                         if let Some(vo) = view_only {
                             vnc_view_only = vo;
                         }
-                        // Only apply pixel format / encoding changes when no FramebufferUpdate
-                        // is in flight so an already-sent server frame cannot misalign the stream.
-                        if !fbu_in_flight && (pending_bpp.is_some() || pending_compress.is_some()) {
+                        // Only apply SetPixelFormat when no FramebufferUpdate is in flight so an
+                        // already-sent server frame cannot be decoded under the wrong pixel format.
+                        if !fbu_in_flight {
                             if let Some(next_bpp) = pending_bpp.take() {
                                 bpp_mode = next_bpp;
                                 bytes_per_pixel = (bpp_mode / 8) as usize;
@@ -289,20 +295,15 @@ pub async fn run_session(
                                     .write_all(&set_pf)
                                     .await
                                     .map_err(|e| format!("VNC SetPixelFormat failed: {e}"))?;
+                                opt_applied = true;
                             }
-                            if let Some(next_compress) = pending_compress.take() {
-                                vnc_compress = next_compress;
-                                enc_label = if vnc_compress { "Zlib" } else { "Raw" };
-                                let enc_msg = build_encodings_msg(vnc_compress);
-                                writer
-                                    .write_all(&enc_msg)
-                                    .await
-                                    .map_err(|e| format!("VNC SetEncodings failed: {e}"))?;
+                            if opt_applied {
+                                fbu_pending = false;
+                                send_fb_update_req(&mut writer, false, fb_w as u16, fb_h as u16).await?;
+                                fbu_in_flight = true;
                             }
-                            fbu_pending = false;
-                            send_fb_update_req(&mut writer, false, fb_w as u16, fb_h as u16).await?;
-                            fbu_in_flight = true;
-                            fbu_in_flight_incremental = false;
+                        }
+                        if opt_applied {
                             let elapsed_ms = last_stat.elapsed().as_millis().max(1) as f32;
                             let kb_per_sec = (bytes_in_sec as f32 * 1000.0 / elapsed_ms) / 1024.0;
                             emit_event(
@@ -315,15 +316,6 @@ pub async fn run_session(
                                     ("codec_format", serde_json::json!(format!("RFB {enc_label} {bpp_mode}b"))),
                                 ],
                             );
-                        } else if fbu_in_flight
-                            && fbu_in_flight_incremental
-                            && (pending_bpp.is_some() || pending_compress.is_some())
-                        {
-                            // A static screen may stall an incremental FramebufferUpdate indefinitely;
-                            // send a 1x1 non-incremental nudge under the current pixel format so the
-                            // pending format/encoding switch applies without misaligning the stream.
-                            send_fb_update_req(&mut writer, false, 1, 1).await?;
-                            fbu_in_flight_incremental = false;
                         }
                     }
                     ProtoCmd::Mouse { mask, x, y, .. } => {
@@ -397,12 +389,11 @@ pub async fn run_session(
                     _ => {}
                 }
             }
-            _ = &mut fbu_sleep, if fbu_pending => {
+            _ = &mut fbu_sleep, if fbu_pending && !fbu_in_flight => {
                 fbu_pending = false;
                 last_frame_time = Instant::now();
                 send_fb_update_req(&mut writer, fbu_incremental, fb_w as u16, fb_h as u16).await?;
                 fbu_in_flight = true;
-                fbu_in_flight_incremental = fbu_incremental;
             }
             read_res = reader.read_exact(&mut msg_type) => {
                 read_res.map_err(|e| format!("VNC read error: {e}"))?;
@@ -489,32 +480,21 @@ pub async fn run_session(
                             }
                         }
                         fbu_in_flight = false;
-                        fbu_in_flight_incremental = false;
                         emit_rgba_frame(&fb, fb_w as u32, fb_h as u32);
                         frames_in_sec += 1;
-                        let mut applied_pending_opt = false;
-                        if pending_bpp.is_some() || pending_compress.is_some() {
-                            if let Some(next_bpp) = pending_bpp.take() {
-                                bpp_mode = next_bpp;
-                                bytes_per_pixel = (bpp_mode / 8) as usize;
-                                let set_pf = build_pixel_format(bpp_mode);
-                                writer
-                                    .write_all(&set_pf)
-                                    .await
-                                    .map_err(|e| format!("VNC SetPixelFormat failed: {e}"))?;
-                            }
-                            if let Some(next_compress) = pending_compress.take() {
-                                vnc_compress = next_compress;
-                                enc_label = if vnc_compress { "Zlib" } else { "Raw" };
-                                let enc_msg = build_encodings_msg(vnc_compress);
-                                writer
-                                    .write_all(&enc_msg)
-                                    .await
-                                    .map_err(|e| format!("VNC SetEncodings failed: {e}"))?;
-                            }
-                            applied_pending_opt = true;
-                        }
-                        if applied_pending_opt || last_stat.elapsed() >= Duration::from_secs(1) {
+                        let applied_pending_bpp = if let Some(next_bpp) = pending_bpp.take() {
+                            bpp_mode = next_bpp;
+                            bytes_per_pixel = (bpp_mode / 8) as usize;
+                            let set_pf = build_pixel_format(bpp_mode);
+                            writer
+                                .write_all(&set_pf)
+                                .await
+                                .map_err(|e| format!("VNC SetPixelFormat failed: {e}"))?;
+                            true
+                        } else {
+                            false
+                        };
+                        if applied_pending_bpp || last_stat.elapsed() >= Duration::from_secs(1) {
                             let elapsed_ms = last_stat.elapsed().as_millis().max(1) as f32;
                             let kb_per_sec = (bytes_in_sec as f32 * 1000.0 / elapsed_ms) / 1024.0;
                             emit_event(
@@ -534,14 +514,13 @@ pub async fn run_session(
                             }
                         }
                         let force_full =
-                            resized || applied_pending_opt || std::mem::take(&mut pending_full_refresh);
+                            resized || applied_pending_bpp || std::mem::take(&mut pending_full_refresh);
                         let since_last = last_frame_time.elapsed();
                         if force_full || min_frame_interval.is_zero() || since_last >= min_frame_interval {
                             last_frame_time = Instant::now();
                             fbu_pending = false;
                             send_fb_update_req(&mut writer, !force_full, fb_w as u16, fb_h as u16).await?;
                             fbu_in_flight = true;
-                            fbu_in_flight_incremental = !force_full;
                         } else {
                             // Non-blocking frame pacing so input commands stay 0ms responsive.
                             fbu_incremental = !force_full;

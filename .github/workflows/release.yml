@@ -151,6 +151,30 @@ jobs:
             title="${subject#发布 }"
           fi
 
+          git fetch --tags --force
+          make_latest="$(RELEASE_TAG="$tag" python3 - <<'PY'
+          import os, re, subprocess
+
+          tag = os.environ["RELEASE_TAG"]
+          m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+          if not m:
+              print("false")
+              raise SystemExit(0)
+
+          current = tuple(int(g) for g in m.groups())
+          raw_tags = subprocess.check_output(["git", "tag", "-l", "v*"], text=True)
+          stable_versions = []
+          for t in raw_tags.splitlines():
+              tm = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", t.strip())
+              if tm:
+                  stable_versions.append(tuple(int(g) for g in tm.groups()))
+          is_latest = (not stable_versions) or (current >= max(stable_versions))
+          print("true" if is_latest else "false")
+          PY
+          )"
+          echo "make_latest=$make_latest"
+          echo "make_latest=$make_latest" >> "$GITHUB_OUTPUT"
+
           echo "commit=$commit"
           echo "pr_number=${pr_number:-none}"
           echo "title=$title"
@@ -184,3 +208,4 @@ jobs:
           tag_name: ${{ needs.verify.outputs.tag }}
           name: ${{ steps.notes.outputs.title }}
           body_path: ${{ runner.temp }}/notes.md
+          make_latest: ${{ steps.notes.outputs.make_latest }}
