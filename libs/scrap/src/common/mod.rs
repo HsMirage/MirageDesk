@@ -55,7 +55,7 @@ pub const STRIDE_ALIGN: usize = 64; // commonly used in libvpx vpx_img_alloc cal
 pub const HW_STRIDE_ALIGN: usize = 0; // recommended by av_frame_get_buffer
 
 // No libaom on the ohos controller build (see build.rs); AV1 is gated out.
-#[cfg(not(target_env = "ohos"))]
+#[cfg(not(any(target_env = "ohos", feature = "no_aom")))]
 pub mod aom;
 #[cfg(not(any(target_os = "ios", target_env = "ohos")))]
 pub mod camera;

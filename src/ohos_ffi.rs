@@ -54,6 +54,15 @@ fn with_event_cb(f: impl FnOnce(EventCallback)) {
     }
 }
 
+#[cfg(all(target_os = "android", feature = "mirage_android"))]
+fn on_android_hw_video_size(sid_u128: u128, width: i32, height: i32) {
+    push_event_for_session(
+        SessionID::from_u128(sid_u128),
+        "video_size",
+        &[("width", json!(width)), ("height", json!(height))],
+    );
+}
+
 fn push_event<V>(name: &str, event: &[(&str, V)])
 where
     V: Sized + Serialize + Clone,
@@ -136,6 +145,7 @@ impl OhosHandler {
 }
 
 impl InvokeUiSession for OhosHandler {
+    #[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
     fn ohos_session_id(&self) -> SessionID {
         self.session_id
     }
@@ -607,7 +617,12 @@ pub extern "C" fn ohos_init(
     // the non-mobile `Config::get_home()` reads $HOME, so the sandbox home
     // passed by the ArkTS side is set as the HOME environment variable.
     std::env::set_var("HOME", cstr(home_dir));
-    // Rebrand the HarmonyOS build as MirageDesk across config, logs and localized messages.
+    #[cfg(target_os = "android")]
+    {
+        *hbb_common::config::APP_HOME_DIR.write().unwrap() = cstr(home_dir).to_owned();
+        *hbb_common::config::APP_DIR.write().unwrap() = cstr(app_dir).to_owned();
+    }
+    // Rebrand the mobile builds as MirageDesk across config, logs and localized messages.
     if let Ok(mut name) = hbb_common::config::APP_NAME.write() {
         *name = "MirageDesk".to_owned();
     }
@@ -617,6 +632,17 @@ pub extern "C" fn ohos_init(
     } else {
         crate::read_custom_client(custom);
     }
+    #[cfg(target_os = "android")]
+    {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("MirageDeskRust"),
+        );
+        #[cfg(feature = "mirage_android")]
+        scrap::android::direct_render::set_size_callback(Some(on_android_hw_video_size));
+    }
+    #[cfg(not(target_os = "android"))]
     let _logger = hbb_common::init_log(false, "miragedesk-ohos");
     log::info!(
         "ohos_init, home: {}, app_dir: {}",
@@ -672,6 +698,7 @@ pub extern "C" fn ohos_init_video(
     {
         return -1;
     }
+    #[cfg(target_env = "ohos")]
     scrap::ohos::direct_render::register(
         session_id.as_u128(),
         display as usize,
@@ -679,6 +706,16 @@ pub extern "C" fn ohos_init_video(
         width,
         height,
     );
+    #[cfg(all(target_os = "android", feature = "mirage_android"))]
+    scrap::android::direct_render::register(
+        session_id.as_u128(),
+        display as usize,
+        surface_id,
+        width,
+        height,
+    );
+    #[cfg(not(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android"))))]
+    let _ = (display, surface_id, width, height);
     if let Some(session) = get_session_by_session_id(&session_id) {
         session.send(Data::ResetDecoder(None));
         // The rebuilt decoder waits on delta frames until something asks the
@@ -698,7 +735,10 @@ pub extern "C" fn ohos_deinit_video(session_id: *const c_char) -> c_int {
     let Some(session_id) = parse_session_id(session_id) else {
         return -1;
     };
+    #[cfg(target_env = "ohos")]
     scrap::ohos::direct_render::unregister(session_id.as_u128());
+    #[cfg(all(target_os = "android", feature = "mirage_android"))]
+    scrap::android::direct_render::unregister(session_id.as_u128());
     if let Some(session) = get_session_by_session_id(&session_id) {
         session.send(Data::ResetDecoder(None));
         let mut msg = Message::new();
@@ -821,7 +861,10 @@ pub extern "C" fn ohos_session_close(session_id: *const c_char) -> c_int {
         return -1;
     };
     if let Some(session) = remove_session_by_session_id(&session_id) {
+        #[cfg(target_env = "ohos")]
         scrap::ohos::direct_render::unregister(session_id.as_u128());
+        #[cfg(all(target_os = "android", feature = "mirage_android"))]
+        scrap::android::direct_render::unregister(session_id.as_u128());
         crate::keyboard::release_remote_keys("map");
         session.close();
         return 0;
@@ -1424,6 +1467,7 @@ pub fn cm_write_clipboard(clipboards: &MultiClipboards) {
 }
 
 fn register_capture_state_hook() {
+    #[cfg(target_env = "ohos")]
     scrap::ohos::screencap::set_on_state_change(Some(Box::new(|state| {
         push_event("server_capture_state", &[("state", &state.to_string())]);
     })));
@@ -1507,13 +1551,27 @@ pub(crate) fn push_input_authorized_event(status: i32) {
 /// asynchronously through the `server_input_authorized` event.
 #[no_mangle]
 pub extern "C" fn ohos_request_input_injection() -> c_int {
-    crate::platform::ohos::request_input_injection()
+    #[cfg(target_env = "ohos")]
+    {
+        return crate::platform::ohos::request_input_injection();
+    }
+    #[cfg(not(target_env = "ohos"))]
+    {
+        -1
+    }
 }
 
 /// 0 unauthorized, 1 authorizing, 2 authorized.
 #[no_mangle]
 pub extern "C" fn ohos_input_injection_status() -> c_int {
-    crate::platform::ohos::input_injection_status()
+    #[cfg(target_env = "ohos")]
+    {
+        return crate::platform::ohos::input_injection_status();
+    }
+    #[cfg(not(target_env = "ohos"))]
+    {
+        0
+    }
 }
 
 /// Set the permanent password (empty string clears it). Returns 0 when the
@@ -1619,7 +1677,10 @@ pub extern "C" fn ohos_server_push_clipboard(text: *const c_char, html: *const c
             ..Default::default()
         });
     }
+    #[cfg(target_env = "ohos")]
     scrap::ohos::ffi::set_clipboards(clips, false);
+    #[cfg(not(target_env = "ohos"))]
+    let _ = clips;
     0
 }
 
@@ -1631,8 +1692,11 @@ pub extern "C" fn ohos_set_display_size(width: c_int, height: c_int) -> c_int {
     if width <= 0 || height <= 0 {
         return -1;
     }
-    crate::platform::ohos::set_display_size(width, height);
-    scrap::ohos::screencap::set_default_screen_size(width, height);
+    #[cfg(target_env = "ohos")]
+    {
+        crate::platform::ohos::set_display_size(width, height);
+        scrap::ohos::screencap::set_default_screen_size(width, height);
+    }
     0
 }
 
@@ -1642,22 +1706,32 @@ pub extern "C" fn ohos_set_display_size(width: c_int, height: c_int) -> c_int {
 /// 1 = canceled by user, 2/3/4/10 = stopped by user/call/switch...).
 #[no_mangle]
 pub extern "C" fn ohos_capture_start(width: c_int, height: c_int) -> c_int {
-    crate::platform::ohos::set_display_size(width, height);
-    register_capture_state_hook();
-    match scrap::ohos::screencap::start(width, height) {
-        Ok(()) => {
-            push_event::<&str>("server_capture_state", &[("state", "-1")]);
-            0
-        }
-        Err(err) => {
-            log::error!("failed to start capture: {err}");
-            -1
-        }
+    #[cfg(target_env = "ohos")]
+    {
+        crate::platform::ohos::set_display_size(width, height);
+        register_capture_state_hook();
+        return match scrap::ohos::screencap::start(width, height) {
+            Ok(()) => {
+                push_event::<&str>("server_capture_state", &[("state", "-1")]);
+                0
+            }
+            Err(err) => {
+                log::error!("failed to start capture: {err}");
+                -1
+            }
+        };
+    }
+    #[cfg(not(target_env = "ohos"))]
+    {
+        let _ = (width, height);
+        register_capture_state_hook();
+        -1
     }
 }
 
 #[no_mangle]
 pub extern "C" fn ohos_capture_stop() -> c_int {
+    #[cfg(target_env = "ohos")]
     scrap::ohos::screencap::stop();
     push_event("server_capture_state", &[("state", "2")]);
     0
@@ -1666,20 +1740,25 @@ pub extern "C" fn ohos_capture_stop() -> c_int {
 /// Toggle microphone collection on the running capture (voice call in/out).
 #[no_mangle]
 pub extern "C" fn ohos_capture_mic(enable: c_int) -> c_int {
-    if scrap::ohos::screencap::set_mic_enabled(enable != 0) {
-        0
-    } else {
-        -1
+    #[cfg(target_env = "ohos")]
+    {
+        if scrap::ohos::screencap::set_mic_enabled(enable != 0) {
+            return 0;
+        }
     }
+    let _ = enable;
+    -1
 }
 
 #[no_mangle]
 pub extern "C" fn ohos_capture_running() -> c_int {
-    if scrap::ohos::screencap::is_running() {
-        1
-    } else {
-        0
+    #[cfg(target_env = "ohos")]
+    {
+        if scrap::ohos::screencap::is_running() {
+            return 1;
+        }
     }
+    0
 }
 
 /// Start a non-RustDesk multi-protocol session (VNC / RDP / SSH / Moonlight).

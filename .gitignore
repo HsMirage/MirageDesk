@@ -17,9 +17,10 @@ cert.pfx
 *png
 *svg
 *jpg
-# App icons referenced by the HarmonyOS manifests.
+# App icons referenced by the HarmonyOS and Android manifests.
 !harmonyos/AppScope/resources/base/media/*.png
 !harmonyos/entry/src/main/resources/base/media/*.png
+!android/app/src/main/res/mipmap-*/*.png
 sciter.dll
 **pdb
 src/bridge_generated.rs
@@ -67,3 +68,16 @@ flutter/web/
 .hvigor/
 *.hap
 *.app
+# Android local build artifacts & caches
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/deps/
+android/.deps-work/
+android/local.properties
+android/app/src/main/jniLibs/**/*.so
+*.apk
+*.aab
+*.keystore
+*.jks

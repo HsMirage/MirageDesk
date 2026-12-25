@@ -36,15 +36,15 @@ pub(crate) mod update_hash;
 mod manual_update;
 mod version;
 pub use version::*;
-#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+#[cfg(all(any(target_os = "android", target_os = "ios", feature = "flutter"), not(feature = "mirage_android")))]
 mod bridge_generated;
-#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+#[cfg(all(any(target_os = "android", target_os = "ios", feature = "flutter"), not(feature = "mirage_android")))]
 pub mod flutter;
-#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+#[cfg(all(any(target_os = "android", target_os = "ios", feature = "flutter"), not(feature = "mirage_android")))]
 pub mod flutter_ffi;
-#[cfg(target_env = "ohos")]
+#[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
 pub mod ohos_ffi;
-#[cfg(target_env = "ohos")]
+#[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
 pub mod ohos_protocols;
 #[cfg(target_env = "ohos")]
 pub mod ohos_audio;

@@ -582,7 +582,7 @@ impl<T: InvokeUiSession> Remote<T> {
 
         // A reconnect started before this round ended: the new round owns the
         // session now, so the closed event must not clobber its state.
-        #[cfg(target_env = "ohos")]
+        #[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
         if _set_disconnected_ok {
             self.handler.on_connection_closed();
         }
@@ -2188,7 +2188,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                 },
                             ));
                             // To make sure current text clipboard data is updated.
-                            #[cfg(not(any(target_os = "ios", target_env = "ohos")))]
+                            #[cfg(not(any(
+                                target_os = "ios",
+                                target_env = "ohos",
+                                all(target_os = "android", feature = "mirage_android")
+                            )))]
                             if let Some(mut rx) = rx {
                                 timeout(CLIPBOARD_INTERVAL, rx.recv()).await.ok();
                             }
@@ -2269,7 +2273,11 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.initial_clipboard_pending = false;
                             update_clipboard(vec![cb], ClipboardSide::Client);
                         }
-                        #[cfg(any(target_os = "ios", target_env = "ohos"))]
+                        #[cfg(any(
+                            target_os = "ios",
+                            target_env = "ohos",
+                            all(target_os = "android", feature = "mirage_android")
+                        ))]
                         {
                             let content = if cb.compress {
                                 hbb_common::compress::decompress(&cb.content)
@@ -2280,7 +2288,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.clipboard(content);
                             }
                         }
-                        #[cfg(target_os = "android")]
+                        #[cfg(all(target_os = "android", not(feature = "mirage_android")))]
                         crate::clipboard::handle_msg_clipboard(cb);
                     }
                 }
@@ -2307,7 +2315,11 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.initial_clipboard_pending = false;
                             update_clipboard(_mcb.clipboards, ClipboardSide::Client);
                         }
-                        #[cfg(any(target_os = "ios", target_env = "ohos"))]
+                        #[cfg(any(
+                            target_os = "ios",
+                            target_env = "ohos",
+                            all(target_os = "android", feature = "mirage_android")
+                        ))]
                         {
                             if let Some(cb) = _mcb
                                 .clipboards
@@ -2323,7 +2335,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                     self.handler.clipboard(content);
                                 }
                             }
-                            #[cfg(target_env = "ohos")]
+                            #[cfg(any(
+                                target_env = "ohos",
+                                all(target_os = "android", feature = "mirage_android")
+                            ))]
                             if let Some(cb) = _mcb
                                 .clipboards
                                 .iter()
@@ -2336,7 +2351,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                 };
                                 self.handler.clipboard_image_png(content);
                             }
-                            #[cfg(target_env = "ohos")]
+                            #[cfg(any(
+                                target_env = "ohos",
+                                all(target_os = "android", feature = "mirage_android")
+                            ))]
                             if let Some(cb) = _mcb
                                 .clipboards
                                 .iter()
@@ -2352,7 +2370,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                             }
                         }
-                        #[cfg(target_os = "android")]
+                        #[cfg(all(target_os = "android", not(feature = "mirage_android")))]
                         crate::clipboard::handle_msg_multi_clipboards(_mcb);
                     }
                 }
