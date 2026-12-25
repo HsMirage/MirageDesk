@@ -271,15 +271,18 @@ async fn deploy_register_throttled() -> bool {
 
 #[cfg(target_os = "android")]
 fn notify_android_needs_deploy() {
-    if NOTIFIED_NEEDS_DEPLOY.load(Ordering::SeqCst) {
-        return;
-    }
-    let event = serde_json::json!({ "name": "android_needs_deploy" }).to_string();
-    if matches!(
-        crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, event),
-        Some(true)
-    ) {
-        NOTIFIED_NEEDS_DEPLOY.store(true, Ordering::SeqCst);
+    #[cfg(not(feature = "mirage_android"))]
+    {
+        if NOTIFIED_NEEDS_DEPLOY.load(Ordering::SeqCst) {
+            return;
+        }
+        let event = serde_json::json!({ "name": "android_needs_deploy" }).to_string();
+        if matches!(
+            crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, event),
+            Some(true)
+        ) {
+            NOTIFIED_NEEDS_DEPLOY.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -342,7 +345,7 @@ impl RendezvousMediator {
                 allow_err!(super::lan::start_listening());
             });
         }
-        #[cfg(not(target_env = "ohos"))]
+        #[cfg(not(any(target_env = "ohos", feature = "mirage_android")))]
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
         loop {

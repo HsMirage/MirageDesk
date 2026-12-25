@@ -62,9 +62,13 @@ fn load_tsnet_lib() -> Result<&'static TsnetLib, String> {
     if let Some(lib) = *guard {
         return Ok(lib);
     }
+    let lib_path = std::env::var("MIRAGE_TSNET_PATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "libmirage_tsnet.so".to_owned());
     let loaded = unsafe {
-        Library::new("libmirage_tsnet.so")
-            .map_err(|e| format!("无法加载内置 Tailscale 核心库 libmirage_tsnet.so: {e}"))?
+        Library::new(&lib_path)
+            .map_err(|e| format!("无法加载内置 Tailscale 核心库 {lib_path}: {e}"))?
     };
     let start: TsnetStartFn = unsafe {
         *loaded
@@ -213,11 +217,16 @@ pub fn tunnel_command_json(action: &str, params_json: &str) -> String {
         "start" => {
             let v: serde_json::Value = serde_json::from_str(params_json).unwrap_or_default();
             let dir = tsnet_state_dir();
+            let default_hostname = if cfg!(target_os = "android") {
+                "miragedesk-android"
+            } else {
+                "miragedesk-ohos"
+            };
             let hostname = v
                 .get("hostname")
                 .and_then(|x| x.as_str())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("miragedesk-ohos");
+                .unwrap_or(default_hostname);
             let auth_key = v.get("auth_key").and_then(|x| x.as_str()).unwrap_or("");
             let control_url = v.get("control_url").and_then(|x| x.as_str()).unwrap_or("");
             let (Ok(c_dir), Ok(c_host), Ok(c_key), Ok(c_ctrl)) = (

@@ -1,12 +1,7 @@
 package main
 
 /*
-#cgo LDFLAGS: -lhilog_ndk.z
 #include <stdlib.h>
-#include <hilog/log.h>
-static void tsnet_hilog(const char *msg) {
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x5253, "TSNET", "%{public}s", msg);
-}
 */
 import "C"
 
@@ -107,7 +102,7 @@ func init() {
 	// Disable magicsock's Linux recvmmsg/sendmmsg batching (matching Android) so
 	// RebindingUDPConn uses net.UDPConn (*net.OpError), allowing our net.go
 	// OpError.Temporary() overlay to catch HongMeng's ECONNABORTED on UDP reads.
-	hostinfo.SetOSVersion("2.0-ohos")
+	hostinfo.SetOSVersion(tsnetOSVersion())
 }
 
 func probeOutboundIP(network string, targets []string) net.IP {
@@ -221,9 +216,7 @@ func tsLogf(format string, args ...any) {
 	if len(msg) > 512 {
 		msg = msg[:512]
 	}
-	cs := C.CString(msg)
-	C.tsnet_hilog(cs)
-	C.free(unsafe.Pointer(cs))
+	tsnetPlatformLog(msg)
 	if strings.Contains(msg, "recvfrom: software caused connection abort") {
 		triggerRebindAsync()
 	}

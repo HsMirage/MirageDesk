@@ -441,7 +441,7 @@ impl Client {
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
             let target = check_port(peer, RELAY_PORT + 1);
-            #[cfg(target_env = "ohos")]
+            #[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
             {
                 let host_only = if peer.parse::<std::net::IpAddr>().is_ok() {
                     peer
@@ -482,7 +482,7 @@ impl Client {
         }
         // Allow connect to {domain}:{port}
         if hbb_common::is_domain_port_str(peer) {
-            #[cfg(target_env = "ohos")]
+            #[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
             {
                 let host_only = peer.rsplit_once(':').map(|(h, _)| h).unwrap_or(peer);
                 if let Some(socks_port) =
@@ -2036,7 +2036,7 @@ impl Client {
         Some(rx_started)
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(all(target_os = "android", not(feature = "mirage_android")))]
     fn try_start_clipboard(_p: Option<()>) -> Option<UnboundedReceiver<()>> {
         let mut clipboard_lock = CLIPBOARD_STATE.lock().unwrap();
         if clipboard_lock.running {
@@ -3517,18 +3517,21 @@ impl LoginConfigHandler {
             msg.image_quality = q.into();
         } else if q == "custom" {
             let config = self.load_config();
-            #[cfg(any(not(target_env = "ohos"), feature = "flutter"))]
+            #[cfg(any(
+                not(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android"))),
+                feature = "flutter"
+            ))]
             let allow_more = !crate::using_public_server() || self.direct == Some(true);
             let quality = if config.custom_image_quality.is_empty() {
                 50
             } else {
                 #[allow(unused_mut)]
                 let mut quality = config.custom_image_quality[0];
-                #[cfg(not(target_env = "ohos"))]
+                #[cfg(not(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android"))))]
                 if !allow_more && quality > 100 {
                     quality = 50;
                 }
-                #[cfg(target_env = "ohos")]
+                #[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
                 {
                     quality = quality.clamp(10, 2000);
                 }
@@ -3545,7 +3548,7 @@ impl LoginConfigHandler {
                 *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
             }
         }
-        #[cfg(target_env = "ohos")]
+        #[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
         if let Some(custom_fps) = self.options.get("custom-fps") {
             let custom_fps = custom_fps.parse::<i32>().unwrap_or(30).clamp(5, 120);
             msg.custom_fps = custom_fps;
@@ -4159,6 +4162,11 @@ pub fn start_video_thread<F, T>(
         get_hwcodec_config();
         #[cfg(target_env = "ohos")]
         let _direct_render_context = scrap::ohos::direct_render::enter(
+            session.ohos_session_id().as_u128(),
+            display,
+        );
+        #[cfg(all(target_os = "android", feature = "mirage_android"))]
+        let _direct_render_context = scrap::android::direct_render::enter(
             session.ohos_session_id().as_u128(),
             display,
         );

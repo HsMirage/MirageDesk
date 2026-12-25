@@ -296,6 +296,25 @@ fn main() {
         return;
     }
 
+    if target_os == "android" {
+        if let Ok(deps_dir) = std::env::var("ANDROID_DEPS_DIR") {
+            let deps_dir = PathBuf::from(deps_dir);
+            let lib = deps_dir.join("lib");
+            let include = vec![deps_dir.join("include")];
+            println!("cargo:rustc-link-search=native={}", lib.display());
+            println!("cargo:rustc-link-lib=static=vpx");
+            println!("cargo:rustc-link-lib=static=yuv");
+            println!("cargo:rustc-link-lib=c++_shared");
+            if std::env::var_os("CARGO_FEATURE_ANDROID_HWCODEC").is_some() {
+                println!("cargo:rustc-link-lib=dylib=mediandk");
+                println!("cargo:rustc-link-lib=dylib=android");
+            }
+            println!("cargo:rustc-cfg=android");
+            gen_ohos_bindings(&include);
+            return;
+        }
+    }
+
     // note: all link symbol names in x86 (32-bit) are prefixed wth "_".
     // run "rustup show" to show current default toolchain, if it is stable-x86-pc-windows-msvc,
     // please install x64 toolchain by "rustup toolchain install stable-x86_64-pc-windows-msvc",

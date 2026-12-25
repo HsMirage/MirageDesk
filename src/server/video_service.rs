@@ -46,7 +46,7 @@ use scrap::vram::{VRamEncoder, VRamEncoderConfig};
 use scrap::ohos::ohcodec::{OhCodecEncoder, OhEncoderConfig};
 #[cfg(not(windows))]
 use scrap::Capturer;
-#[cfg(not(target_env = "ohos"))]
+#[cfg(not(any(target_env = "ohos", feature = "mirage_android")))]
 use scrap::aom::AomEncoderConfig;
 use scrap::{
     codec::{Encoder, EncoderCfg},
@@ -1175,16 +1175,16 @@ fn get_encoder_config(
             },
             keyframe_interval,
         }),
-        #[cfg(not(target_env = "ohos"))]
+        #[cfg(not(any(target_env = "ohos", feature = "mirage_android")))]
         CodecFormat::AV1 => EncoderCfg::AOM(AomEncoderConfig {
             width: c.width as _,
             height: c.height as _,
             quality,
             keyframe_interval,
         }),
-        #[cfg(target_env = "ohos")]
-        // AV1 is never negotiated on ohos (aom stub); keep the match total.
-        CodecFormat::AV1 => unreachable!("AV1 encoding is not supported on ohos"),
+        #[cfg(any(target_env = "ohos", feature = "mirage_android"))]
+        // AV1 is never negotiated without libaom; keep the match total.
+        CodecFormat::AV1 => unreachable!("AV1 encoding is not supported in this build"),
         _ => EncoderCfg::VPX(VpxEncoderConfig {
             width: c.width as _,
             height: c.height as _,

@@ -1714,7 +1714,7 @@ impl<T: InvokeUiSession> Session<T> {
 }
 
 pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
-    #[cfg(target_env = "ohos")]
+    #[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
     fn ohos_session_id(&self) -> SessionID {
         Default::default()
     }
@@ -1765,15 +1765,15 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn clipboard(&self, content: String);
     // A remote PNG image clipboard payload, for UIs that can write it to the
     // system pasteboard (OpenHarmony controller).
-    #[cfg(target_env = "ohos")]
+    #[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
     fn clipboard_image_png(&self, content: Vec<u8>) {}
-    // A remote HTML clipboard payload (OpenHarmony controller).
-    #[cfg(target_env = "ohos")]
+    // A remote HTML clipboard payload (OpenHarmony / Mirage Android controller).
+    #[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
     fn clipboard_html(&self, _html: String) {}
     // The session is over (network drop or terminal error). Only the
-    // OpenHarmony controller consumes it: its page has no other close signal
-    // and would otherwise keep showing a connecting spinner.
-    #[cfg(target_env = "ohos")]
+    // OpenHarmony / Mirage Android controller consumes it: its page has no
+    // other close signal and would otherwise keep showing a connecting spinner.
+    #[cfg(any(target_env = "ohos", all(target_os = "android", feature = "mirage_android")))]
     fn on_connection_closed(&self) {}
     fn cancel_msgbox(&self, tag: &str);
     fn switch_back(&self, id: &str);
