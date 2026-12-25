@@ -758,6 +758,7 @@ struct RemotePage {
   @State showErrorDialog: boolean = false;
   @State msgboxText: string = '';
   @State msgboxHasRetry: boolean = false;
+  @State msgboxRelayHint: boolean = false;
   @State passwordInput: string = '';
   @State rememberPassword: boolean = false;
   @State twofaInput: string = '';
@@ -1184,6 +1185,8 @@ struct RemotePage {
         break;
       case 'connection_ready': {
         this.connState = 'ready';
+        this.showErrorDialog = false;
+        this.msgboxRelayHint = false;
         if (this.protocolName === 'RustDesk') {
           const savedQ = ffiSessionGetOption(this.uuid, 'image_quality');
           if (savedQ.length > 0) {
@@ -1261,6 +1264,7 @@ struct RemotePage {
         this.showPasswordDialog = false;
         this.showTwofaDialog = false;
         this.showErrorDialog = false;
+        this.msgboxRelayHint = false;
         this.showVoiceCallIncomingDialog = false;
         break;
       case 'permission': {
@@ -2197,15 +2201,36 @@ struct RemotePage {
       this.remoteW > 0 && this.remoteH > 0;
   }
 
+  private formatMsgboxText(raw: string): string {
+    if (raw.trim().toLowerCase() === 'deadline has elapsed') {
+      try {
+        return getContext(this).resourceManager.getStringSync($r('app.string.conn_deadline_elapsed'));
+      } catch (_e) {
+        return raw;
+      }
+    }
+    return raw;
+  }
+
+  private reconnectRustDesk(forceRelay: boolean): void {
+    this.showErrorDialog = false;
+    this.msgboxRelayHint = false;
+    this.msgboxText = '';
+    this.connState = 'connecting';
+    ffiSessionReconnect(this.uuid, forceRelay);
+  }
+
   private onMsgbox(ev: RdeskEvent): void {
     const type = ev.get('type');
-    this.msgboxText = ev.get('text');
+    const isRelayHint = type === 'relay-hint' || type === 'relay-hint2';
+    this.msgboxRelayHint = isRelayHint;
+    this.msgboxText = this.formatMsgboxText(ev.get('text'));
     this.msgboxHasRetry = ev.bool('hasRetry');
     if (type === 'input-password' || type === 're-input-password') {
       this.showPasswordDialog = true;
     } else if (type === 'input-2fa') {
       this.showTwofaDialog = true;
-    } else if (this.msgboxHasRetry) {
+    } else if (isRelayHint || this.msgboxHasRetry) {
       this.showErrorDialog = true;
     } else {
       promptAction.showToast({ message: this.msgboxText, duration: 3000 });
@@ -5772,16 +5797,53 @@ struct RemotePage {
                   .textAlign(TextAlign.Center)
                   .constraintSize({ maxWidth: '82%' })
               }
-              Text($r('app.string.back_home'))
-                .fontSize(13)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(AppColors.DARK_ACCENT_TEXT)
-                .padding({ left: 22, right: 22, top: 10, bottom: 10 })
-                .borderRadius(12)
-                .backgroundColor(AppColors.DARK_ACCENT)
-                .onClick(() => {
-                  this.disconnect();
-                })
+              if (this.protocolName === 'RustDesk') {
+                Row({ space: 8 }) {
+                  Text($r('app.string.back_home'))
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(AppColors.DARK_TEXT)
+                    .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+                    .borderRadius(12)
+                    .backgroundColor(AppColors.DARK_CARD)
+                    .border({ width: 0.6, color: AppColors.DARK_BORDER })
+                    .onClick(() => {
+                      this.disconnect();
+                    })
+                  Text($r('app.string.retry'))
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(AppColors.DARK_TEXT)
+                    .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+                    .borderRadius(12)
+                    .backgroundColor(AppColors.DARK_CARD)
+                    .border({ width: 0.6, color: AppColors.DARK_BORDER })
+                    .onClick(() => {
+                      this.reconnectRustDesk(false);
+                    })
+                  Text($r('app.string.connect_via_relay'))
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(AppColors.DARK_ACCENT_TEXT)
+                    .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+                    .borderRadius(12)
+                    .backgroundColor(AppColors.DARK_ACCENT)
+                    .onClick(() => {
+                      this.reconnectRustDesk(true);
+                    })
+                }
+              } else {
+                Text($r('app.string.back_home'))
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(AppColors.DARK_ACCENT_TEXT)
+                  .padding({ left: 22, right: 22, top: 10, bottom: 10 })
+                  .borderRadius(12)
+                  .backgroundColor(AppColors.DARK_ACCENT)
+                  .onClick(() => {
+                    this.disconnect();
+                  })
+              }
             }
             .padding(22)
             .borderRadius(20)
@@ -7582,16 +7644,27 @@ struct RemotePage {
                 .fontColor(AppColors.DARK_TEXT).backgroundColor(AppColors.DARK_CARD)
                 .onClick(() => {
                   this.showErrorDialog = false;
+                  this.msgboxRelayHint = false;
                   this.disconnect();
                 })
               Button($r('app.string.retry'))
                 .layoutWeight(1).height(42).borderRadius(12)
-                .fontColor(AppColors.DARK_ACCENT_TEXT)
-                .backgroundColor(AppColors.DARK_ACCENT)
+                .fontColor(this.protocolName === 'RustDesk' && this.msgboxRelayHint
+                  ? AppColors.DARK_TEXT : AppColors.DARK_ACCENT_TEXT)
+                .backgroundColor(this.protocolName === 'RustDesk' && this.msgboxRelayHint
+                  ? AppColors.DARK_CARD : AppColors.DARK_ACCENT)
                 .onClick(() => {
-                  this.showErrorDialog = false;
-                  ffiSessionReconnect(this.uuid, false);
+                  this.reconnectRustDesk(false);
                 })
+              if (this.protocolName === 'RustDesk') {
+                Button($r('app.string.connect_via_relay'))
+                  .layoutWeight(1).height(42).borderRadius(12)
+                  .fontColor(this.msgboxRelayHint ? AppColors.DARK_ACCENT_TEXT : AppColors.DARK_TEXT)
+                  .backgroundColor(this.msgboxRelayHint ? AppColors.DARK_ACCENT : AppColors.DARK_CARD)
+                  .onClick(() => {
+                    this.reconnectRustDesk(true);
+                  })
+              }
             }
             .width('100%')
           }

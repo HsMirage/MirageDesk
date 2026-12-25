@@ -1019,6 +1019,8 @@
     { "name": "device_source_tailscale", "value": "组网" },
     { "name": "device_source_official", "value": "官方" },
     { "name": "device_source_custom_relay", "value": "自建" },
-    { "name": "device_source_public", "value": "公网" }
+    { "name": "device_source_public", "value": "公网" },
+    { "name": "connect_via_relay", "value": "中继重连" },
+    { "name": "conn_deadline_elapsed", "value": "加密握手超时（deadline has elapsed），建议点击「中继重连」或检查对端与网络。" }
   ]
 }
