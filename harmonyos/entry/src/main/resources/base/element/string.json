@@ -1019,6 +1019,8 @@
     { "name": "device_source_tailscale", "value": "TS" },
     { "name": "device_source_official", "value": "Official" },
     { "name": "device_source_custom_relay", "value": "Relay" },
-    { "name": "device_source_public", "value": "WAN" }
+    { "name": "device_source_public", "value": "WAN" },
+    { "name": "connect_via_relay", "value": "Relay Retry" },
+    { "name": "conn_deadline_elapsed", "value": "Handshake timed out (deadline has elapsed). Try Relay Retry or check the remote device and network." }
   ]
 }

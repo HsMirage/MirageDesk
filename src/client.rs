@@ -369,6 +369,16 @@ fn tcp_punch_allowed() -> bool {
             || crate::get_webrtc_enabled())
 }
 
+#[inline]
+fn should_fallback_secure_to_relay_for(
+    typ: &str,
+    direct: bool,
+    has_relay_server: bool,
+    mobile_direct_fallback: bool,
+) -> bool {
+    has_relay_server && (typ == "WebRTC" || (mobile_direct_fallback && direct))
+}
+
 impl Client {
     const CLIENT_CLIPBOARD_NAME: &'static str = "client-clipboard";
 
@@ -1585,7 +1595,7 @@ impl Client {
             (None, false) => select_ok(direct_futures).await.map(|c| c.0),
             (None, true) => Err(anyhow!("No direct transport available")),
         };
-        let (mut conn, kcp, mut typ, mut direct) = match direct_result {
+        let (mut conn, mut kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
             Err(e) => (Err(e), None, "", false),
         };
@@ -1633,12 +1643,17 @@ impl Client {
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
-                // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
-                // coordinated relay instead of failing the whole attempt. The guard is dropped
-                // first so the bad pc is closed promptly.
-                log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);
+            Err(e)
+                if should_fallback_secure_to_relay_for(
+                    typ,
+                    direct,
+                    !relay_server.is_empty(),
+                    cfg!(target_env = "ohos"),
+                ) =>
+            {
+                log::warn!("{typ} secure handshake failed ({e}), falling back to relay");
                 drop(webrtc_guard.take());
+                kcp = None;
                 match Self::request_relay(
                     peer_id,
                     relay_server.to_owned(),
@@ -1669,11 +1684,7 @@ impl Client {
                     }
                     Err(relay_e) => {
                         interface.update_direct(Some(direct));
-                        bail!(
-                            "WebRTC secure failed ({}); relay fallback also failed: {}",
-                            e,
-                            relay_e
-                        );
+                        bail!("{typ} secure failed ({e}); relay fallback also failed: {relay_e}");
                     }
                 }
             }
@@ -5219,7 +5230,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
         }
 
         // relay-hint
-        if cfg!(feature = "flutter") && relay_hint {
+        if (cfg!(feature = "flutter") || cfg!(target_env = "ohos")) && relay_hint {
             self.msgbox(relay_hint_type, title, &text, "");
         } else {
             self.msgbox("error", title, &text, "");
@@ -6160,5 +6171,21 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+}
+
+#[cfg(test)]
+mod direct_secure_fallback_tests {
+    use super::should_fallback_secure_to_relay_for;
+
+    #[test]
+    fn falls_back_only_when_allowed_and_relay_exists() {
+        assert!(should_fallback_secure_to_relay_for("WebRTC", true, true, false));
+        assert!(!should_fallback_secure_to_relay_for("TCP", true, true, false));
+        assert!(should_fallback_secure_to_relay_for("TCP", true, true, true));
+        assert!(should_fallback_secure_to_relay_for("UDP", true, true, true));
+        assert!(should_fallback_secure_to_relay_for("IPv6", true, true, true));
+        assert!(!should_fallback_secure_to_relay_for("Relay", false, true, true));
+        assert!(!should_fallback_secure_to_relay_for("TCP", true, false, true));
     }
 }
