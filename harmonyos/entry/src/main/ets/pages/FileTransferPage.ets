@@ -486,7 +486,7 @@ struct FileTransferPage {
       if (uris.length === 0) {
         return;
       }
-      fs.copyFileSync(path, uris[0]);
+      await fs.copyFile(path, uris[0]);
       promptAction.showToast({ message: $r('app.string.export_done'), duration: 2000 });
     } catch (e) {
       hilog.warn(LOG_DOMAIN, TAG, 'save %{public}s failed: %{public}s', path, `${e}`);
